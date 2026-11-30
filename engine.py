@@ -23,7 +23,7 @@ import urllib.request
 import numpy as np
 
 # app.py と対で更新する版番号。app.py はこの番号で古い engine.py を検知する
-ENGINE_VERSION = 7
+ENGINE_VERSION = 8
 
 MODEL_URLS = {
     "lite": ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -48,6 +48,23 @@ STRICTNESS = {
 
 _IMG_LMS = {}
 _IMG_LOCK = threading.Lock()
+ROI_SOURCE_MAX_WIDTH = 1280   # 切り出し検出に使うフレームの横幅の上限（メモリ節約。精度は640pxより高いまま）
+
+
+def trim_memory():
+    """使い終わったメモリを OS に返す（大きな画像を何度も扱うと、Linux では解放後もメモリが残りやすい）。"""
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _detect_full(frame_bgr, kind="full"):
+    """画面全体の人物検出。プレビューと同じモデルを共用する（モデルを2つ読み込まないため）。"""
+    with _IMG_LOCK:
+        return _detect(_get_img_landmarker(kind), frame_bgr)
 
 
 # ----------------------------------------------------------------------
@@ -792,6 +809,21 @@ def trunk_angle(lms, aspect, direction=1):
     return int(round(180.0 - lean))
 
 
+def _prune_frames(frames_jpg, segs, rec, keep_recent=30, edge=4):
+    """キャプチャ用に保存したフレームのうち、着地・離地になりえないものを捨てる（メモリ節約）。
+    残す: 各接地区間の最初と最後の edge フレーム、まだ接地の判定が確定しない直近 keep_recent フレーム。"""
+    if not rec:
+        return
+    keep = set()
+    for sg in segs:
+        for i in sg["pos"][:edge] + sg["pos"][-edge:]:
+            keep.add(rec[i][0])
+    newest = rec[-1][0]
+    for f in list(frames_jpg):
+        if f not in keep and f < newest - keep_recent:
+            del frames_jpg[f]
+
+
 def _first_ok(sg, rec, from_end=False, need=(11, 12, 23, 24, 25, 26, 27, 28), look=3):
     """接地区間の最初（または最後）の数フレームから、必要な関節が見えているフレームの位置を返す。"""
     order = list(zip(sg["pos"], sg["sides"]))
@@ -872,7 +904,6 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         raise ValueError("動画を開けませんでした。")
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
-    landmarker = _make_landmarker(video_mode=True, num_poses=4, kind=model)  # ロック前・再取得用(画面全体)
     tracker = TargetTracker(target_point, fps, strictness)
 
     writer = None
@@ -904,7 +935,10 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
             if not ok:
                 end_reason = "動画の終端に到達しました"
                 break
-            img = resize_frame(raw, max_width)  # 表示・描画・全体検出用 (縮小)。切り出し検出は元解像度の raw から行う
+            img = resize_frame(raw, max_width)  # 表示・描画・全体検出用 (縮小)
+            # 切り出し検出用（640px より高精細・最大 1280px）。4K などの元フレームはここで手放す
+            src = raw if raw.shape[1] <= ROI_SOURCE_MAX_WIDTH else resize_frame(raw, ROI_SOURCE_MAX_WIDTH)
+            del raw
             H, W = img.shape[:2]
             aspect = W / float(H)
 
@@ -913,7 +947,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
 
             lms = None  # このフレームのターゲットの骨格 (見つからなければ None)
             if not tracker.locked:
-                people = _detect(landmarker, img, ts)
+                people = _detect_full(img, model)
                 hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV) if people else None
                 ti = tracker.acquire(people, hsv)
                 if ti is not None:
@@ -922,13 +956,13 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
                 # ① 前フレームの骨格の周辺だけを検出 (ROI追跡)
                 x0, y0, x1, y1 = tracker.roi(H, W)
-                sx, sy = raw.shape[1] / float(W), raw.shape[0] / float(H)
+                sx, sy = src.shape[1] / float(W), src.shape[0] / float(H)
                 people = detect_people_roi(
-                    raw, (int(x0 * sx), int(y0 * sy), int(x1 * sx), int(y1 * sy)), kind=model)
+                    src, (int(x0 * sx), int(y0 * sy), int(x1 * sx), int(y1 * sy)), kind=model)
                 ti = tracker.match(people, hsv)
                 # ② 取れなければ画面全体で探し直す (同じ人かどうかは位置・大きさ・服の色で厳密に確認)
                 if ti is None:
-                    full = _detect(landmarker, img, ts)
+                    full = _detect_full(img, model)
                     j = tracker.match(full, hsv)
                     if j is not None:
                         people, ti = full, j
@@ -992,7 +1026,9 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
 
             # 最初のN歩分の接地区間（離地まで）が取れたら打ち切り
             if max_steps and rec and n_done % check_every == 0:
-                got, _ = _build_steps(detect_stances(rec, fps, gy, tol, final=False), rec, aspect, 0.0)
+                segs_now = detect_stances(rec, fps, gy, tol, final=False)
+                _prune_frames(frames_jpg, segs_now, rec, keep_recent=int(fps * 0.8) + 6)
+                got, _ = _build_steps(segs_now, rec, aspect, 0.0)
                 if len(got) >= max_steps:
                     end_reason = f"ロックした走者の最初の{max_steps}歩分の接地を取得したため解析を終了しました"
                     break
@@ -1001,15 +1037,14 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 break
 
             if n_done % 60 == 0:
-                gc.collect()
+                trim_memory()
             if progress_callback and n_done % 5 == 0:
                 progress_callback(min(1.0, n_done / n_all), f"フレーム {idx}/{end_frame + 1} を処理中...")
     finally:
         cap.release()
-        landmarker.close()
         if writer is not None:
             writer.release()
-        gc.collect()
+        trim_memory()
 
     # ---- 接地区間ごとに、着地と離地の瞬間で計測する（地面は画面の下辺と平行な線） ----
     steps, skipped = _build_steps(detect_stances(rec, fps, gy, tol, final=True), rec, aspect, 0.0)
@@ -1053,6 +1088,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                     label = "着地" if kind == "td" else "離地"
                     captures.append((s["step"], kind, buf.tobytes(), f"第{s['step']}歩目 {label} / Frame {fidx}"))
     frames_jpg.clear()
+    trim_memory()
 
     playable = False
     if out_path is not None:
