@@ -85,6 +85,32 @@ def evaluate_hip(angle):
         return "WARNING (Upright)", "体幹前面のホールド力不足", "シザースもも上げ"
 
 
+# すねの角度（膝〜足首の線と地面＝画面の下辺と平行な線の角度。進行方向側から測る。垂直 = 90°）の理想範囲。
+# ラルフ・マンの基準値を (下限, 上限) の度数で書き込むと評価が有効になる。例: SHANK_IDEAL_RANGE = (88, 95)
+# None のままなら角度だけを表示し、評価はしない。
+SHANK_IDEAL_RANGE = None
+
+
+def shank_ideal_text():
+    if SHANK_IDEAL_RANGE is None:
+        return "未設定"
+    return f"{SHANK_IDEAL_RANGE[0]}〜{SHANK_IDEAL_RANGE[1]}°"
+
+
+def evaluate_shank(angle):
+    """すねの角度の評価。原因・ドリルは従来の膝の評価と同じ対応:
+    大きい（すねが後ろへ倒れ、足が体より前に着く）= オーバーストライド / 小さい（すねが前へ倒れる）= 潰れ。"""
+    if SHANK_IDEAL_RANGE is None:
+        return "未設定 (No Standard)", "", ""
+    lo, hi = SHANK_IDEAL_RANGE
+    if lo <= angle <= hi:
+        return "ELITE (Ideal Range)", "", ""
+    elif angle > hi:
+        return "WARNING (Over-Stride)", "ハムストリングス・臀筋の引き戻し力不足", "ストレートレッグラン、Aスキップ"
+    else:
+        return "WARNING (Too Bent)", "エキセントリック筋力不足 (潰れ)", "デプスジャンプ、アンクルホップ"
+
+
 # ----------------------------------------------------------------------
 # 動画ユーティリティ
 # ----------------------------------------------------------------------
@@ -830,10 +856,26 @@ def _pick_vertical_frame(cands):
     return int(cands[int(np.argmin(np.abs(t - target)))][0])
 
 
-def _build_steps(segs, rec, aspect, ground_angle=None):
-    """接地区間ごとに、足首〜胸の線が地面に最も垂直になったフレームを選んで角度を評価する。"""
-    if ground_angle is None:
-        ground_angle = estimate_ground_angle(segs, rec, aspect)
+def shank_angle(lms, side, aspect, direction=1):
+    """すね（足首→膝の線）と地面（画面の下辺と平行な線）の角度。進行方向側から測る（0〜180°、垂直 = 90°）。
+    膝が足首より前（すねが前へ倒れる）なら 90° より小さく、足首が膝より前なら 90° より大きい。"""
+    _, _, k, a = _SIDE_IDX[side][:4]
+    vx = (float(lms[k, 0]) - float(lms[a, 0])) * aspect * direction
+    vy = float(lms[a, 1]) - float(lms[k, 1])   # 上向きを正に
+    return int(round(math.degrees(math.atan2(vy, vx))))
+
+
+def running_direction(rec):
+    """走る向き（画面右へ = 1、左へ = -1）。"""
+    if len(rec) < 2:
+        return 1
+    return 1 if person_center(rec[-1][1])[0] >= person_center(rec[0][1])[0] else -1
+
+
+def _build_steps(segs, rec, aspect, ground_angle=0.0):
+    """接地区間ごとに、足首〜胸の線が地面（画面の下辺と平行）に最も垂直になったフレームを選び、
+    すねの角度（対地面）と体幹（股関節）の角度を評価する。"""
+    direction = running_direction(rec)
     steps, skipped = [], []
     for sg in segs:
         if not sg["complete"]:
@@ -855,12 +897,15 @@ def _build_steps(segs, rec, aspect, ground_angle=None):
             continue
         idx = _pick_vertical_frame(cands)
         side, knee, hip, bend, lean = info[idx]
-        k_eval, k_res, k_drill = evaluate_knee(knee)
+        shank = shank_angle(dict(rec)[idx], side, aspect, direction)
+        s_eval, s_res, s_drill = evaluate_shank(shank)
         h_eval, h_res, h_drill = evaluate_hip(hip)
         steps.append({
             "step": len(steps) + 1, "frame": idx, "touchdown": td, "toeoff": to, "leg": side,
-            "knee_ang": knee, "knee_eval": k_eval, "knee_res": k_res, "knee_drill": k_drill,
+            "shank_ang": shank, "shank_eval": s_eval, "shank_res": s_res, "shank_drill": s_drill,
+            "shank_ideal": shank_ideal_text(),
             "hip_ang": hip, "hip_eval": h_eval, "hip_res": h_res, "hip_drill": h_drill,
+            "knee_joint": knee,  # 参考：膝の関節角（腰-膝-足首）
             "lean": round(abs(float(lean)), 1), "bend": round(float(bend), 4),
         })
     return steps, skipped
@@ -1039,9 +1084,8 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         gc.collect()
 
     # ---- 接地区間ごとに「足首〜胸の線が地面に最も垂直な瞬間」を選ぶ ----
-    segs_final = detect_stances(rec, fps, gy, tol, final=True)
-    ground_angle = estimate_ground_angle(segs_final, rec, aspect) if auto_ground else 0.0
-    steps, skipped = _build_steps(segs_final, rec, aspect, ground_angle)
+    # 地面は常に「画面の下辺と平行な線」として扱う
+    steps, skipped = _build_steps(detect_stances(rec, fps, gy, tol, final=True), rec, aspect, 0.0)
     if max_steps and len(steps) > max_steps:
         steps = steps[:max_steps]
     if max_steps and len(steps) >= max_steps:
@@ -1068,7 +1112,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
             _draw_person(im, lms, TARGET_COLOR, 2)
             _draw_ankles(im, lms, gy, tol)
             _label(im, "TARGET", (10, 22), TARGET_COLOR)
-            _label(im, f"STEP {s['step']} ({s['leg']})  knee {s['knee_ang']}  trunk {s['hip_ang']}",
+            _label(im, f"STEP {s['step']} ({s['leg']})  shank {s['shank_ang']}  trunk {s['hip_ang']}",
                    (10, h_ - 12), (0, 255, 255))
             ok_j, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok_j:
@@ -1085,9 +1129,11 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     # ------------------------------ レポート ------------------------------
     report_text = "### 🏃‍♂️ スプリント バイオメカニクス 診断レポート（エリート基準連動型）\n\n"
     report_text += "> 📌 **【ラルフ・マン エリート基準（比較用）】**\n"
-    report_text += "> * **膝角度（接地時）:** `152〜155度` が理想\n"
-    report_text += "> * **体幹角度（接地時）:** `170〜176度` が理想\n\n"
+    report_text += (f"> * **すねの角度（膝〜足首の線と地面の角度。垂直 = 90°）:** `{shank_ideal_text()}`"
+                    f"{' が理想' if SHANK_IDEAL_RANGE else '（基準値が未設定のため評価なし）'}\n")
+    report_text += "> * **体幹角度（股関節: 肩-腰-膝）:** `170〜176度` が理想\n\n"
     report_text += ("> 📐 **計測タイミング:** 各接地（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間\n"
+                    "> * 地面の向きは、画面の下辺と平行な線として扱います\n"
                     f"> * 地面: {'走者の足の動きから自動検出' if auto_ground else f'手動指定（高さ {gy:.3f}・幅 {tol:.3f}）'}\n\n")
     if lock_start is not None:
         report_text += (f"> 🎯 **解析対象:** 最初にロックオンした走者 1名のみ（フレーム {lock_start}〜{lock_end}）\n"
@@ -1104,10 +1150,10 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         for data in steps:
             report_text += (f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / 接地 Frame {data['touchdown']}〜"
                             f"{data['toeoff']}、計測 Frame {data['frame']}・足首〜胸の傾き {data['lean']}度）**\n")
-            report_text += (f"* **膝角度:** `計測値 {data['knee_ang']}度` （基準: 152〜155度） "
-                            f"-> **{data['knee_eval']}**\n")
-            if data["knee_res"]:
-                report_text += f"  * *原因:* {data['knee_res']}\n  * *対策:* {data['knee_drill']}\n"
+            report_text += (f"* **すねの角度（対地面）:** `計測値 {data['shank_ang']}度` （基準: {data['shank_ideal']}） "
+                            f"-> **{data['shank_eval']}**\n")
+            if data["shank_res"]:
+                report_text += f"  * *原因:* {data['shank_res']}\n  * *対策:* {data['shank_drill']}\n"
             report_text += (f"* **体幹角度:** `計測値 {data['hip_ang']}度` （基準: 170〜176度） "
                             f"-> **{data['hip_eval']}**\n")
             if data["hip_res"]:
