@@ -148,6 +148,7 @@ hr{ border:none; height:1px; background:var(--line) !important; margin:1.4rem 0 
 .m-value{ font-size:1.75rem; font-weight:700; letter-spacing:-.02em; line-height:1.15; color:var(--ink); font-variant-numeric:tabular-nums; margin:.1rem 0 .25rem; }
 .pill{ display:inline-block; padding:.1rem .55rem; border-radius:999px; font-size:.74rem; font-weight:650; }
 .pill.ok{ background:var(--ok-bg); color:var(--ok); } .pill.warn{ background:var(--warn-bg); color:var(--warn); }
+.pill.na{ background:var(--fill-2); color:var(--ink-2); }
 .m-note{ font-size:.78rem; line-height:1.45; color:var(--ink-2); margin-top:.3rem; }
 .m-note b{ color:var(--ink); font-weight:600; }
 
@@ -303,6 +304,8 @@ _LEG = {"Right": "右脚", "Left": "左脚"}
 
 
 def _pill(ev):
+    if ev.startswith("未設定"):
+        return '<span class="pill na">基準値 未設定</span>'
     label = ev[ev.find("(") + 1:ev.rfind(")")] if "(" in ev and ")" in ev else ev
     cls = "ok" if ev.startswith("ELITE") else "warn"
     return f'<span class="pill {cls}">{html.escape(label)}</span>'
@@ -312,6 +315,8 @@ def _metric(name, ideal, angle, ev, cause, drill):
     if cause:
         note = (f'<div class="m-note"><b>原因</b>　{html.escape(cause)}<br>'
                 f'<b>ドリル</b>　{html.escape(drill)}</div>')
+    elif ev.startswith("未設定"):
+        note = '<div class="m-note">基準値が未設定のため、角度のみ表示しています</div>'
     else:
         note = '<div class="m-note">エリート基準の範囲内です</div>'
     return (f'<div class="metric"><div class="m-top"><span>{name}</span><span>基準 {ideal}</span></div>'
@@ -333,8 +338,10 @@ def _step_row(s, jpg):
         f'<div class="step-head"><span class="step-no">{s["step"]}歩目</span>'
         f'<span class="step-meta">{_LEG.get(s["leg"], s["leg"])}　{_span(s)}</span></div>'
         f'<div class="metrics">'
-        + _metric("膝角度", "152〜155°", s["knee_ang"], s["knee_eval"], s["knee_res"], s["knee_drill"])
-        + _metric("体幹角度", "170〜176°", s["hip_ang"], s["hip_eval"], s["hip_res"], s["hip_drill"])
+        + (_metric("すねの角度（対地面）", s["shank_ideal"], s["shank_ang"], s["shank_eval"], s["shank_res"],
+                   s["shank_drill"]) if "shank_ang" in s else
+           _metric("膝角度", "152〜155°", s["knee_ang"], s["knee_eval"], s["knee_res"], s["knee_drill"]))
+        + _metric("体幹角度（股関節）", "170〜176°", s["hip_ang"], s["hip_eval"], s["hip_res"], s["hip_drill"])
         + '</div></div></div>'
     )
 
@@ -346,8 +353,8 @@ def render_result(res):
     head_l, head_r = columns([1, 1], vertical_alignment="center")
     with head_l:
         st.markdown('<div class="res-title">診断結果</div>'
-                    '<div class="res-sub">ラルフ・マンのエリート基準：膝 152〜155°　体幹 170〜176°'
-                    '<br>各接地の中で、足首〜胸の線が地面に最も垂直になった瞬間で計測</div>',
+                    f'<div class="res-sub">基準：すね（対地面） {engine.shank_ideal_text()}　体幹（股関節） 170〜176°'
+                    '<br>各接地の中で、足首〜胸の線が地面（画面の下辺と平行）に最も垂直になった瞬間で計測</div>',
                     unsafe_allow_html=True)
     with head_r:
         b1, b2, b3 = st.columns(3)
