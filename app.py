@@ -1,4 +1,6 @@
+import base64
 import gc
+import html
 import os
 import tempfile
 
@@ -30,173 +32,130 @@ STRETCH = {"width": "stretch"} if _ver >= (1, 50) else {"use_container_width": T
 
 
 # ----------------------------------------------------------------------
-# 見た目（Apple「リキッドグラス」風）— 表示だけを変える。解析の動作には一切関わらない
+# 見た目（Apple 風のシンプルなデザイン）— 表示だけを変える。解析の動作には関わらない
 # ----------------------------------------------------------------------
 _LIGHT_VARS = """
-  --ink:#1d1d1f; --ink-2:rgba(29,29,31,.60);
-  --glass:linear-gradient(150deg,rgba(255,255,255,.70),rgba(255,255,255,.30));
-  --glass-flat:rgba(255,255,255,.46);
-  --stroke:rgba(255,255,255,.85); --stroke-soft:rgba(255,255,255,.55);
-  --hi:rgba(255,255,255,.95);
-  --shadow:0 18px 50px rgba(64,84,150,.16), 0 2px 8px rgba(64,84,150,.08);
-  --shadow-sm:0 6px 18px rgba(64,84,150,.14);
-  --track:rgba(29,29,31,.12);
-  --bg:radial-gradient(52rem 38rem at 6% -6%, #b6d9ff 0, transparent 62%),
-       radial-gradient(46rem 36rem at 98% 2%, #e0cbff 0, transparent 60%),
-       radial-gradient(50rem 38rem at 86% 104%, #ffd8c4 0, transparent 62%),
-       radial-gradient(42rem 34rem at -4% 96%, #c2f2e3 0, transparent 62%),
-       #eef2fb;
+  --bg:#f5f5f7; --card:#ffffff; --fill:rgba(120,120,128,.10); --fill-2:rgba(120,120,128,.16);
+  --line:rgba(0,0,0,.07); --ink:#1d1d1f; --ink-2:#6e6e73;
+  --accent:#0071e3; --accent-hover:#0077ed;
+  --ok:#248a3d; --ok-bg:rgba(52,199,89,.14); --warn:#b25000; --warn-bg:rgba(255,149,0,.14);
+  --shadow:0 1px 2px rgba(0,0,0,.04), 0 6px 20px rgba(0,0,0,.05);
 """
 _DARK_VARS = """
-  --ink:#f5f5f7; --ink-2:rgba(245,245,247,.62);
-  --glass:linear-gradient(150deg,rgba(255,255,255,.17),rgba(255,255,255,.05));
-  --glass-flat:rgba(255,255,255,.08);
-  --stroke:rgba(255,255,255,.26); --stroke-soft:rgba(255,255,255,.14);
-  --hi:rgba(255,255,255,.34);
-  --shadow:0 18px 56px rgba(0,0,0,.50), 0 2px 8px rgba(0,0,0,.30);
-  --shadow-sm:0 6px 18px rgba(0,0,0,.40);
-  --track:rgba(255,255,255,.18);
-  --bg:radial-gradient(52rem 38rem at 6% -6%, #1d4ed8 0, transparent 62%),
-       radial-gradient(46rem 36rem at 98% 2%, #7c3aed 0, transparent 60%),
-       radial-gradient(50rem 38rem at 86% 104%, #be4b6b 0, transparent 62%),
-       radial-gradient(42rem 34rem at -4% 96%, #0f766e 0, transparent 62%),
-       #070b18;
+  --bg:#000000; --card:#1c1c1e; --fill:rgba(120,120,128,.20); --fill-2:rgba(120,120,128,.28);
+  --line:rgba(255,255,255,.08); --ink:#f5f5f7; --ink-2:#98989d;
+  --accent:#0a84ff; --accent-hover:#409cff;
+  --ok:#30d158; --ok-bg:rgba(48,209,88,.16); --warn:#ff9f0a; --warn-bg:rgba(255,159,10,.16);
+  --shadow:0 1px 2px rgba(0,0,0,.4);
 """
 
 _BASE_CSS = """
-:root{ --accent:#0a84ff; --accent-hi:#5ab0ff; --radius:26px; }
-
-/* ---- 背景・全体 ---- */
+/* ---- 全体 ---- */
 html, body, .stApp{
   font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP","Yu Gothic",system-ui,sans-serif;
   -webkit-font-smoothing:antialiased;
 }
-.stApp{ background:var(--bg); background-attachment:fixed; }
-[data-testid="stAppViewContainer"], [data-testid="stMain"], section.main{ background:transparent; }
-[data-testid="stHeader"]{ background:transparent; }
-[data-testid="stMainBlockContainer"], .block-container{
-  max-width:1180px; padding-top:2.6rem; padding-bottom:5rem;
-}
+.stApp{ background:var(--bg); }
+[data-testid="stAppViewContainer"], [data-testid="stMain"], section.main, [data-testid="stHeader"]{ background:transparent; }
+[data-testid="stMainBlockContainer"], .block-container{ max-width:1120px; padding-top:2.2rem; padding-bottom:1rem; }
 footer, [data-testid="stFooter"]{ visibility:hidden; }
 [data-testid="stHeaderActionElements"]{ display:none; }
+.st-key-hidden_uploader{ display:none !important; }
 
 /* ---- 文字 ---- */
 .stApp, .stApp p, .stApp li, .stApp label, .stApp span,
 .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
 [data-testid="stMarkdownContainer"], [data-testid="stWidgetLabel"]{ color:var(--ink); }
-[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] *,
-[data-testid="stImageCaption"], .glass-sub{ color:var(--ink-2) !important; }
-h1{ font-size:2.5rem !important; font-weight:700 !important; letter-spacing:-.028em !important; line-height:1.15 !important; padding:0 0 .2rem !important; }
-h2{ font-size:1.45rem !important; font-weight:650 !important; letter-spacing:-.018em !important; margin-top:1.4rem !important; padding-bottom:.2rem !important; }
-h3{ font-weight:650 !important; letter-spacing:-.012em !important; }
-.glass-sub{ font-size:1.02rem; line-height:1.7; margin:.2rem 0 1.4rem; max-width:52rem; }
-h1, h2, .glass-sub, .card-title{ word-break:auto-phrase; text-wrap:pretty; }
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] *, .sub{ color:var(--ink-2) !important; }
+h1{ font-size:2.3rem !important; font-weight:700 !important; letter-spacing:-.025em !important; line-height:1.15 !important; padding:0 !important; }
+h2{ font-size:1.3rem !important; font-weight:650 !important; letter-spacing:-.015em !important; margin-top:1.2rem !important; padding-bottom:.15rem !important; }
+.sub{ font-size:1rem; line-height:1.6; margin:.35rem 0 1.2rem; }
+h1, h2, .sub, .card-title, .res-title{ word-break:auto-phrase; text-wrap:pretty; }
 
-/* ---- ガラスのカード（枠付きコンテナ） ---- */
-[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"]),
+/* ---- カード（枠付きコンテナ） ---- */
 div[data-testid="stVerticalBlockBorderWrapper"]{
-  background:var(--glass) !important;
-  border:1px solid var(--stroke) !important;
-  border-radius:var(--radius) !important;
-  -webkit-backdrop-filter:blur(26px) saturate(185%);
-  backdrop-filter:blur(26px) saturate(185%);
-  box-shadow:inset 0 1.5px 0 var(--hi), inset 0 -1px 0 var(--stroke-soft), var(--shadow);
-  padding:.35rem .5rem;
+  background:var(--card) !important; border:1px solid var(--line) !important;
+  border-radius:18px !important; box-shadow:var(--shadow); padding:.3rem .45rem;
 }
-.card-title{ display:flex; align-items:center; gap:.6rem; font-weight:650; font-size:1.05rem; letter-spacing:-.01em; margin:.1rem 0 .2rem; color:var(--ink); }
+.card-title{ display:flex; align-items:center; gap:.55rem; font-weight:650; font-size:1rem; margin:.1rem 0 .15rem; color:var(--ink); }
 .card-title .chip{
-  display:inline-flex; align-items:center; justify-content:center; width:1.6rem; height:1.6rem; border-radius:50%;
-  font-size:.82rem; font-weight:700; color:#fff;
-  background:linear-gradient(180deg,var(--accent-hi),var(--accent));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.6), 0 3px 10px rgba(10,132,255,.35);
+  display:inline-flex; align-items:center; justify-content:center; width:1.45rem; height:1.45rem; border-radius:50%;
+  font-size:.75rem; font-weight:700; color:#fff; background:var(--accent);
 }
 
 /* ---- ボタン ---- */
-.stButton > button, .stDownloadButton > button, [data-testid^="stBaseButton"]{
-  border-radius:999px !important; min-height:2.8rem; padding:.55rem 1.3rem; font-weight:600; letter-spacing:-.005em;
-  background:var(--glass) !important; color:var(--ink) !important;
-  border:1px solid var(--stroke) !important;
-  -webkit-backdrop-filter:blur(18px) saturate(180%); backdrop-filter:blur(18px) saturate(180%);
-  box-shadow:inset 0 1.5px 0 var(--hi), var(--shadow-sm) !important;
-  transition:transform .18s ease, box-shadow .18s ease, filter .18s ease;
+.stButton > button, .stDownloadButton > button, [data-testid^="stBaseButton"], [data-testid="stPopover"] button{
+  border-radius:999px !important; min-height:2.6rem; padding:.45rem 1.2rem; font-weight:600;
+  background:var(--fill) !important; color:var(--accent) !important; border:none !important; box-shadow:none !important;
+  transition:background .15s ease;
 }
-.stButton > button:hover, .stDownloadButton > button:hover, [data-testid^="stBaseButton"]:hover{
-  transform:translateY(-1px); filter:brightness(1.04);
-  box-shadow:inset 0 1.5px 0 var(--hi), 0 12px 28px rgba(64,84,150,.20) !important;
-}
-.stButton > button:active, .stDownloadButton > button:active{ transform:scale(.985); }
-.stButton > button:focus-visible, .stDownloadButton > button:focus-visible{ outline:3px solid rgba(10,132,255,.55) !important; outline-offset:2px; }
-.stButton > button p, .stDownloadButton > button p, [data-testid^="stBaseButton"] p{ color:inherit !important; font-weight:600; }
-.stButton > button:disabled, [data-testid^="stBaseButton"]:disabled{ opacity:.45; transform:none; filter:none; }
+.stButton > button:hover, .stDownloadButton > button:hover, [data-testid^="stBaseButton"]:hover,
+[data-testid="stPopover"] button:hover{ background:var(--fill-2) !important; }
+.stButton > button:focus-visible, .stDownloadButton > button:focus-visible{ outline:3px solid color-mix(in srgb, var(--accent) 45%, transparent) !important; outline-offset:2px; }
+.stButton > button *, .stDownloadButton > button *, [data-testid^="stBaseButton"] *, [data-testid="stPopover"] button *{ color:inherit !important; }
+.stButton > button p, .stDownloadButton > button p, [data-testid^="stBaseButton"] p, [data-testid="stPopover"] button p{ font-weight:600; }
+.stButton > button:disabled, [data-testid^="stBaseButton"]:disabled{ opacity:.4; }
 [data-testid="stBaseButton-primary"], .stButton > button[kind="primary"]{
-  background:linear-gradient(180deg,#5ab0ff 0%,#0a84ff 100%) !important; color:#fff !important;
-  border:1px solid rgba(255,255,255,.55) !important;
-  box-shadow:inset 0 1.5px 0 rgba(255,255,255,.7), inset 0 -2px 6px rgba(0,60,160,.25), 0 14px 34px rgba(10,132,255,.38) !important;
-  font-size:1.05rem; min-height:3.2rem;
+  background:var(--accent) !important; color:#fff !important; min-height:3rem; font-size:1.02rem;
 }
+[data-testid="stBaseButton-primary"]:hover, .stButton > button[kind="primary"]:hover{ background:var(--accent-hover) !important; }
 [data-testid="stBaseButton-primary"] p, .stButton > button[kind="primary"] p{ color:#fff !important; }
-[data-testid="stBaseButton-primary"]:disabled{ background:linear-gradient(180deg,#5ab0ff,#0a84ff) !important; }
 
 /* ---- アップロード ---- */
 [data-testid="stFileUploader"] section, [data-testid="stFileUploaderDropzone"]{
-  background:var(--glass) !important; border:1.5px dashed rgba(10,132,255,.55) !important; border-radius:var(--radius) !important;
-  -webkit-backdrop-filter:blur(22px) saturate(180%); backdrop-filter:blur(22px) saturate(180%);
-  box-shadow:inset 0 1.5px 0 var(--hi), var(--shadow-sm); padding:1.6rem 1.4rem;
+  background:var(--card) !important; border:1.5px dashed var(--fill-2) !important; border-radius:18px !important;
+  box-shadow:var(--shadow); padding:1.4rem 1.3rem;
 }
 [data-testid="stFileUploader"] small, [data-testid="stFileUploaderDropzoneInstructions"] *{ color:var(--ink-2) !important; }
-[data-testid="stFileUploaderFile"]{ border-radius:16px; background:var(--glass-flat); padding:.3rem .6rem; }
 
-/* ---- スライダー・ラジオ ---- */
-/* Streamlit 標準の赤いアクセントを、色相回転でシステムブルーに寄せる（テーマ設定を変えずに済む） */
+/* ---- スライダー・ラジオ（標準の赤を色相回転で青に寄せる） ---- */
 [data-testid="stSlider"], [data-testid="stRadio"] [data-baseweb="radio"] > div:first-child{ filter:hue-rotate(212deg) saturate(1.15); }
-[data-testid="stSlider"] [role="slider"]{
-  background:#fff !important; border:1px solid rgba(0,0,0,.06) !important;
-  box-shadow:0 3px 10px rgba(0,0,0,.28), inset 0 1px 0 #fff !important; height:1.45rem !important; width:1.45rem !important;
-}
-[data-testid="stSlider"] [role="slider"]:focus-visible{ outline:3px solid rgba(10,132,255,.55); outline-offset:2px; }
 [data-testid="stSliderThumbValue"]{ font-weight:650; }
 [data-testid="stTickBarMin"], [data-testid="stTickBarMax"]{ color:var(--ink-2) !important; }
-[data-testid="stRadio"] label[data-baseweb="radio"]{
-  background:var(--glass-flat); border:1px solid var(--stroke-soft); border-radius:16px; padding:.5rem .9rem; margin:.15rem 0;
-  -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
-}
 
 /* ---- メッセージ・進捗 ---- */
-[data-testid="stAlert"]{
-  border-radius:20px !important; border:1px solid var(--stroke) !important;
-  background:var(--glass-flat) !important;
-  -webkit-backdrop-filter:blur(20px) saturate(180%); backdrop-filter:blur(20px) saturate(180%);
-  box-shadow:inset 0 1.5px 0 var(--hi), var(--shadow-sm);
-}
+[data-testid="stAlert"]{ border-radius:14px !important; border:none !important; background:var(--fill) !important; }
 [data-testid="stAlert"] *{ color:var(--ink) !important; }
-[data-testid="stProgress"] > div > div{ border-radius:999px; background:var(--track) !important; height:.55rem; }
-[data-testid="stProgress"] > div > div > div{ border-radius:999px; background:linear-gradient(90deg,#5ab0ff,#0a84ff) !important; }
-[data-testid="stExpander"]{
-  border:1px solid var(--stroke) !important; border-radius:22px !important; background:var(--glass) !important;
-  -webkit-backdrop-filter:blur(22px) saturate(180%); backdrop-filter:blur(22px) saturate(180%);
-  box-shadow:inset 0 1.5px 0 var(--hi), var(--shadow-sm);
-}
-[data-testid="stExpander"] details, [data-testid="stExpander"] summary{ border-radius:22px; }
-hr{ border:none; height:1px; background:var(--stroke-soft) !important; margin:1.6rem 0 !important; }
+[data-testid="stProgress"] > div > div{ border-radius:999px; background:var(--fill) !important; height:.5rem; }
+[data-testid="stProgress"] > div > div > div{ border-radius:999px; background:var(--accent) !important; }
+hr{ border:none; height:1px; background:var(--line) !important; margin:1.4rem 0 !important; }
 
-/* ---- 画像・動画 ---- */
-[data-testid="stImage"] img, [data-testid="stVideo"] video, .stVideo video{
-  border-radius:20px; box-shadow:0 10px 34px rgba(30,40,90,.22);
-}
+/* ---- 画像 ---- */
+[data-testid="stImage"] img{ border-radius:14px; }
 
 /* ---- 凡例 ---- */
-.legend{ display:flex; flex-wrap:wrap; gap:.5rem; margin:.7rem 0 .2rem; }
-.legend span{
-  display:inline-flex; align-items:center; gap:.5rem; padding:.34rem .8rem; border-radius:999px; font-size:.86rem; font-weight:550;
-  background:var(--glass-flat); border:1px solid var(--stroke-soft); color:var(--ink);
-  -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
+.legend{ display:flex; flex-wrap:wrap; gap:.45rem; margin:.65rem 0 .2rem; }
+.legend span{ display:inline-flex; align-items:center; gap:.45rem; padding:.3rem .75rem; border-radius:999px; font-size:.84rem; background:var(--fill); color:var(--ink); }
+.legend i{ width:.7rem; height:.7rem; border-radius:50%; display:inline-block; }
+.legend .o{ background:#ff8c00; } .legend .g0{ background:#a1a1a6; } .legend .g1{ background:#34c759; } .legend .r{ background:#ff3b30; }
+
+/* ---- 結果ページ ---- */
+.res-title{ font-size:1.9rem; font-weight:700; letter-spacing:-.022em; line-height:1.2; color:var(--ink); }
+.res-sub{ font-size:.92rem; color:var(--ink-2); margin-top:.25rem; }
+.step-row{
+  display:grid; grid-template-columns:minmax(0,300px) minmax(0,1fr); gap:20px; align-items:center;
+  background:var(--card); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow);
+  padding:10px 16px 10px 10px; margin:0 0 10px;
 }
-.legend i{ width:.8rem; height:.8rem; border-radius:50%; display:inline-block; box-shadow:inset 0 1px 0 rgba(255,255,255,.55); }
-.legend .o{ background:#ff8c00; } .legend .g0{ background:#a1a1a6; } .legend .g1{ background:#30d158; } .legend .r{ background:#ff453a; }
+.step-row img{ width:100%; display:block; border-radius:11px; }
+.step-row .noimg{ aspect-ratio:16/9; border-radius:11px; background:var(--fill); }
+.step-head{ display:flex; align-items:baseline; gap:.6rem; margin-bottom:.45rem; }
+.step-no{ font-size:1.1rem; font-weight:700; letter-spacing:-.01em; color:var(--ink); }
+.step-meta{ font-size:.85rem; color:var(--ink-2); }
+.metrics{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.metric{ background:var(--fill); border-radius:13px; padding:.5rem .75rem .55rem; }
+.m-top{ display:flex; justify-content:space-between; gap:.5rem; font-size:.78rem; color:var(--ink-2); }
+.m-value{ font-size:1.75rem; font-weight:700; letter-spacing:-.02em; line-height:1.15; color:var(--ink); font-variant-numeric:tabular-nums; margin:.1rem 0 .25rem; }
+.pill{ display:inline-block; padding:.1rem .55rem; border-radius:999px; font-size:.74rem; font-weight:650; }
+.pill.ok{ background:var(--ok-bg); color:var(--ok); } .pill.warn{ background:var(--warn-bg); color:var(--warn); }
+.m-note{ font-size:.78rem; line-height:1.45; color:var(--ink-2); margin-top:.3rem; }
+.m-note b{ color:var(--ink); font-weight:600; }
 
 @media (max-width:760px){
-  h1{ font-size:1.9rem !important; }
+  h1{ font-size:1.8rem !important; }
   [data-testid="stMainBlockContainer"], .block-container{ padding-left:1rem; padding-right:1rem; padding-top:1.6rem; }
+  .step-row{ grid-template-columns:1fr; padding:10px; }
+  .metrics{ grid-template-columns:1fr; }
 }
 @media (prefers-reduced-motion:reduce){ *{ transition:none !important; } }
 """
@@ -213,7 +172,7 @@ def _theme_mode():
     return None
 
 
-def inject_glass_css():
+def inject_css():
     mode = _theme_mode()
     if mode == "dark":
         root = ":root{" + _DARK_VARS + "}"
@@ -229,11 +188,32 @@ def card_title(letter, text):
                 unsafe_allow_html=True)
 
 
-inject_glass_css()
+def keyed_container(key):
+    """key 付きのコンテナ（CSS で隠すため）。古い Streamlit では普通のコンテナ。"""
+    try:
+        return st.container(key=key)
+    except TypeError:
+        return st.container()
 
-st.title("スプリント バイオメカニクス 診断システム")
-st.markdown('<p class="glass-sub">横から撮影したスプリント動画をアップロードし、'
-            'ラルフ・マンのエリート基準に基づいた動作解析を行います。</p>', unsafe_allow_html=True)
+
+def columns(spec, **kw):
+    try:
+        return st.columns(spec, **kw)
+    except TypeError:
+        kw.pop("vertical_alignment", None)
+        return st.columns(spec, **kw)
+
+
+inject_css()
+
+# ページ（setup = 設定と解析 / result = 診断結果）
+# 結果ページでは設定用のスライダーを表示しないため、値が消えないよう明示的に保持する
+for _k in ("start_f", "ground_y", "tol"):
+    if _k in st.session_state:
+        st.session_state[_k] = st.session_state[_k]
+if st.session_state.get("page") == "result" and not st.session_state.get("result"):
+    st.session_state["page"] = "setup"
+on_result = st.session_state.get("page") == "result"
 
 
 # ----------------------------------------------------------------------
@@ -251,7 +231,7 @@ def discard_video():
     p = st.session_state.get("video_path")
     if p and os.path.exists(p):
         os.remove(p)
-    for k in ("video_path", "video_id", "info", "result", "start_f", "ground_y", "tol", "target_no", "_ankle_y"):
+    for k in ("video_path", "video_id", "info", "result", "page", "start_f", "ground_y", "tol", "target_no"):
         st.session_state.pop(k, None)
     cached_frame_people.clear()
     gc.collect()
@@ -263,12 +243,29 @@ def discard_and_reset_uploader():
     st.session_state["uploader_n"] = st.session_state.get("uploader_n", 0) + 1
 
 
+def go_setup():
+    st.session_state["page"] = "setup"
+
+
+def go_result():
+    st.session_state["page"] = "result"
+
+
 # ----------------------------------------------------------------------
-# ステップ1: アップロード
+# ステップ1: アップロード（結果ページでは隠すだけ。ファイルは保持される）
 # ----------------------------------------------------------------------
-st.header("① 動画を選ぶ")
-uploaded = st.file_uploader("スプリント動画 (.mp4, .mov)", type=["mp4", "mov"], label_visibility="collapsed",
-                            key=f"uploader_{st.session_state.get('uploader_n', 0)}")
+if not on_result:
+    st.title("スプリント バイオメカニクス 診断システム")
+    st.markdown('<p class="sub">横から撮影したスプリント動画をアップロードし、'
+                'ラルフ・マンのエリート基準に基づいた動作解析を行います。</p>', unsafe_allow_html=True)
+    st.header("① 動画を選ぶ")
+    upload_box = st.container()
+else:
+    upload_box = keyed_container("hidden_uploader")
+
+with upload_box:
+    uploaded = st.file_uploader("スプリント動画 (.mp4, .mov)", type=["mp4", "mov"], label_visibility="collapsed",
+                                key=f"uploader_{st.session_state.get('uploader_n', 0)}")
 
 if uploaded is None:
     if "video_path" in st.session_state:
@@ -290,6 +287,7 @@ if st.session_state.get("video_id") != vid_id:
         st.error(str(e))
         discard_video()
         st.stop()
+    on_result = False
 
 path = st.session_state["video_path"]
 info = st.session_state["info"]
@@ -297,6 +295,96 @@ n_frames = info["frames"]
 fps = info["fps"]
 last = n_frames - 1
 
+
+# ----------------------------------------------------------------------
+# 結果ページ（解析が終わると自動でこのページに切り替わる）
+# ----------------------------------------------------------------------
+_LEG = {"Right": "右脚", "Left": "左脚"}
+
+
+def _pill(ev):
+    label = ev[ev.find("(") + 1:ev.rfind(")")] if "(" in ev and ")" in ev else ev
+    cls = "ok" if ev.startswith("ELITE") else "warn"
+    return f'<span class="pill {cls}">{html.escape(label)}</span>'
+
+
+def _metric(name, ideal, angle, ev, cause, drill):
+    if cause:
+        note = (f'<div class="m-note"><b>原因</b>　{html.escape(cause)}<br>'
+                f'<b>ドリル</b>　{html.escape(drill)}</div>')
+    else:
+        note = '<div class="m-note">エリート基準の範囲内です</div>'
+    return (f'<div class="metric"><div class="m-top"><span>{name}</span><span>基準 {ideal}</span></div>'
+            f'<div class="m-value">{int(angle)}°</div>{_pill(ev)}{note}</div>')
+
+
+def _step_row(s, jpg):
+    img = (f'<img alt="第{s["step"]}歩目の接地" src="data:image/jpeg;base64,{base64.b64encode(jpg).decode()}">'
+           if jpg else '<div class="noimg"></div>')
+    return (
+        f'<div class="step-row">{img}<div>'
+        f'<div class="step-head"><span class="step-no">{s["step"]}歩目</span>'
+        f'<span class="step-meta">{_LEG.get(s["leg"], s["leg"])}　Frame {s["frame"]}</span></div>'
+        f'<div class="metrics">'
+        + _metric("膝角度", "152〜155°", s["knee_ang"], s["knee_eval"], s["knee_res"], s["knee_drill"])
+        + _metric("体幹角度", "170〜176°", s["hip_ang"], s["hip_eval"], s["hip_res"], s["hip_drill"])
+        + '</div></div></div>'
+    )
+
+
+def render_result(res):
+    ex = res["extras"]
+    steps = ex.get("steps")
+
+    head_l, head_r = columns([1, 1], vertical_alignment="center")
+    with head_l:
+        st.markdown('<div class="res-title">診断結果</div>'
+                    '<div class="res-sub">ラルフ・マンのエリート基準：膝 152〜155°　体幹 170〜176°</div>',
+                    unsafe_allow_html=True)
+    with head_r:
+        b1, b2, b3 = st.columns(3)
+        b1.button("設定に戻る", on_click=go_setup, **STRETCH)
+        b2.download_button("レポートを保存", res["report"], file_name="sprint_report.md", **STRETCH)
+        if ex.get("thumbs"):
+            if hasattr(st, "popover"):
+                try:
+                    pop = b3.popover("追跡確認", **STRETCH)
+                except TypeError:
+                    pop = b3.popover("追跡確認")
+                with pop:
+                    st.caption("解析した人の切り抜きです。同じ人が続いているか確認できます。")
+                    st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=80)
+            else:
+                with b3.expander("追跡確認"):
+                    st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=80)
+
+    if ex.get("lock_start") is not None:
+        st.caption(f"解析対象：最初にロックオンした走者 1名（フレーム {ex['lock_start']}〜{ex['lock_end']}）。"
+                   f"{ex.get('end_reason', '')}")
+
+    if steps is None:
+        # 古い engine.py の場合：従来どおりレポート文とキャプチャを表示
+        st.markdown(res["report"])
+        for _, jpg, cap_text in ex.get("captures", []):
+            st.image(jpg, caption=cap_text, **STRETCH)
+        return
+    if not steps:
+        st.warning("接地を検出できませんでした。「設定に戻る」から、緑のラインの高さや「接地とみなす幅」、"
+                   "解析を始める位置を見直してください。")
+        return
+
+    caps = {c[0]: c[1] for c in ex.get("captures", [])}
+    st.markdown("".join(_step_row(s, caps.get(s["step"])) for s in steps), unsafe_allow_html=True)
+
+
+if on_result:
+    render_result(st.session_state["result"])
+    st.stop()
+
+
+# ----------------------------------------------------------------------
+# 設定ページ
+# ----------------------------------------------------------------------
 st.caption(f"{info['width']}×{info['height']} / {fps:.1f}fps / {n_frames}フレーム "
            f"（解析時は横幅{PREVIEW_WIDTH}pxに自動縮小します）")
 
@@ -305,9 +393,6 @@ st.session_state.setdefault("ground_y", 0.80)
 st.session_state.setdefault("tol", 0.05)
 
 
-# ----------------------------------------------------------------------
-# コールバック
-# ----------------------------------------------------------------------
 def cb_find_first():
     with st.spinner("最初に人が映るフレームを探しています..."):
         f = engine.find_first_person_frame(path, 0, kind=MODEL_KIND)
@@ -318,15 +403,6 @@ def cb_find_first():
         st.session_state["_msg"] = ("success", f"フレーム {f} で最初の人物を検出し、解析の開始位置に設定しました。")
 
 
-def cb_fit_ground():
-    y = st.session_state.get("_ankle_y")
-    if y is not None:
-        st.session_state["ground_y"] = float(min(0.99, max(0.30, round(y, 3))))
-
-
-# ----------------------------------------------------------------------
-# ステップ2・3: 走者と接地ラインを合わせる（プレビュー = 解析の開始フレーム）
-# ----------------------------------------------------------------------
 st.header("② 走者と地面の高さを合わせる")
 st.caption("左のプレビューは「解析を始める位置」の画面です。この画面の内容どおりに解析されます。")
 
@@ -376,8 +452,6 @@ with right:
     with st.container(border=True):
         card_title("C", "地面の高さ（緑のライン）")
         st.slider("緑のラインを、走者の足元の高さに合わせる", 0.30, 0.99, step=0.005, key="ground_y")
-        st.button("足首の高さに自動で合わせる", on_click=cb_fit_ground, **STRETCH,
-                  disabled=(t_idx is None))
         st.slider("接地とみなす幅（広いほど接地を拾いやすい）", 0.02, 0.15, step=0.005, key="tol")
 
 ground_y = st.session_state["ground_y"]
@@ -386,7 +460,6 @@ tol = st.session_state["tol"]
 # --- 左: プレビュー ---
 with left:
     if frame is not None:
-        st.session_state["_ankle_y"] = engine.lowest_ankle_y(people[t_idx]) if t_idx is not None else None
         img = engine.render_preview(frame, people, t_idx, ground_y, tol, start_f, None)
         st.image(img, **STRETCH)
         st.markdown(
@@ -400,61 +473,36 @@ with left:
                    "走者の足が着地する高さに、帯の中心の線が来るように調整してください。")
 
 # ----------------------------------------------------------------------
-# ステップ4: 解析
+# ステップ3: 解析（終わったら結果ページへ）
 # ----------------------------------------------------------------------
 st.header("③ 解析する")
 run = st.button("動作解析を開始する", type="primary", **STRETCH,
                 disabled=(target_point is None))
 if target_point is None:
     st.caption("走者が見つかると押せるようになります。")
+elif st.session_state.get("result"):
+    st.button("前回の結果を表示", on_click=go_result)
 
+done = False
 if run:
     bar = st.progress(0.0)
     try:
         out_path, report, ex = engine.analyze_sprint(
             path, ground_y, start_f, last, target_point, tol, PREVIEW_WIDTH, dry_run=False,
             progress_callback=lambda f, t: bar.progress(f, text=t),
-            strictness=STRICTNESS, max_steps=MAX_STEPS, model=MODEL_KIND)
-        video_bytes = None
+            strictness=STRICTNESS, max_steps=MAX_STEPS, model=MODEL_KIND, write_video=False)
         if out_path and os.path.exists(out_path):
-            with open(out_path, "rb") as fh:
-                video_bytes = fh.read()
-            os.remove(out_path)  # 即座に削除
-        st.session_state["result"] = {"report": report, "extras": ex, "video": video_bytes}
+            os.remove(out_path)  # 解析動画は使わないので、万一作られても即削除
+        st.session_state["result"] = {"report": report, "extras": ex}
+        st.session_state["page"] = "result"
+        done = True
     except Exception as e:
         st.error(f"解析中にエラーが発生しました: {e}")
     finally:
         bar.empty()
         gc.collect()
-
-res = st.session_state.get("result")
-if res:
-    ex = res["extras"]
-    st.divider()
-    st.header("④ 結果")
-    with st.container(border=True):
-        st.markdown(res["report"])
-        st.download_button("レポートをダウンロード (.md)", res["report"], file_name="sprint_report.md")
-
-    if ex["captures"]:
-        st.markdown("#### 接地瞬間のキャプチャ")
-        cols = st.columns(3)
-        for i, (_, jpg, cap_text) in enumerate(ex["captures"]):
-            cols[i % 3].image(jpg, caption=cap_text, **STRETCH)
-
-    if ex.get("thumbs"):
-        with st.expander("追跡確認（解析した人の切り抜き）— 同じ人が続いているか確認できます"):
-            st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=90)
-
-    if res["video"]:
-        st.markdown("#### 解析動画")
-        if ex["playable"]:
-            st.video(res["video"])
-        else:
-            st.caption("この環境のエンコーダーではブラウザ再生できない形式です。ダウンロードしてご確認ください。"
-                       "（packages.txt に `ffmpeg` を追加するとブラウザで直接再生できます）")
-        st.download_button("解析動画をダウンロード", res["video"], file_name="sprint_analysis.mp4",
-                           mime="video/mp4")
+if done:
+    st.rerun()
 
 st.divider()
 st.button("アップロード動画と解析データを破棄する", on_click=discard_and_reset_uploader)
