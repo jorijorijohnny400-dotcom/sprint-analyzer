@@ -213,6 +213,14 @@ def columns(spec, **kw):
 
 inject_css()
 
+# app.py と engine.py は対で更新する必要がある。古い engine.py のままなら、エラーの代わりに対処方法を表示
+_ENGINE_OK = all(hasattr(engine, n) for n in ("trunk_angle", "knee_separation", "TRUNK_ROTATION_GOOD_MAX"))
+if not _ENGINE_OK:
+    st.error("engine.py が古いバージョンのままです。GitHub の engine.py を最新のものに差し替えてから、"
+             "右下の「Manage app」→「Reboot app」でアプリを再起動してください。")
+    st.stop()
+ROT_MAX = getattr(engine, "TRUNK_ROTATION_GOOD_MAX", 5)   # 体幹の回転の目安（度）
+
 # ページ（setup = 設定と解析 / result = 診断結果）
 # 結果ページでは設定用のスライダーを表示しないため、値が消えないよう明示的に保持する
 for _k in ("start_f", "ground_y", "tol", "manual_ground"):
@@ -350,7 +358,7 @@ def _step_row(s, jpg_td, jpg_to):
         f'<div class="metrics">'
         + _metric("膝角度（着地）", "基準 152〜155°", f'{s["knee_ang"]}°', s["knee_eval"])
         + _metric("体幹（離地）", "基準 約173°", f'{s["trunk_to"]}°', s["trunk_eval"])
-        + _metric("体幹の回転", f"基準 {engine.TRUNK_ROTATION_GOOD_MAX}°以内", f'{s["trunk_rot"]}°', s["rot_eval"])
+        + _metric("体幹の回転", f"基準 {ROT_MAX}°以内", f'{s["trunk_rot"]}°', s["rot_eval"])
         + _metric("膝の離れ（着地）", "太もも長比・小さいほど良い", sep)
         + '</div>' + _advice(s) + '</div></div>'
     )
@@ -364,7 +372,7 @@ def render_result(res):
     with head_l:
         st.markdown('<div class="res-title">診断結果</div>'
                     '<div class="res-sub">ラルフ・マンの基準：膝（着地）152〜155°・体幹（離地）約173°'
-                    f'・体幹の回転 {engine.TRUNK_ROTATION_GOOD_MAX}°以内'
+                    f'・体幹の回転 {ROT_MAX}°以内'
                     '<br>体幹は胴体の傾き（直立 = 180°）。各歩の着地と離地で計測</div>',
                     unsafe_allow_html=True)
     with head_r, keyed_container("res_actions"):
@@ -387,6 +395,9 @@ def render_result(res):
                 with b3.expander("追跡確認"):
                     st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=80)
 
+    if steps and any(k not in steps[0] for k in ("trunk_to", "trunk_td", "trunk_rot", "rot_eval")):
+        st.info("前のバージョンで解析した結果です。「設定に戻る」から、もう一度「動作解析を開始する」を押してください。")
+        return
     if steps is None:
         # 古い engine.py の場合：従来どおりレポート文とキャプチャを表示
         st.markdown(res["report"])
