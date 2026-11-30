@@ -675,11 +675,13 @@ def _reencode_h264(path):
 
 def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end_frame=None,
                    target_point=None, ground_tol=0.05, max_width=640, dry_run=False,
-                   progress_callback=None, max_captures=40, strictness="標準", max_steps=3, model="full"):
+                   progress_callback=None, max_captures=40, strictness="標準", max_steps=3, model="full",
+                   write_video=True):
     """
     戻り値: (output_video_path or None, report_text, extras)
       extras = {captures, thumbs, trajectory, track, lock_start, lock_end, end_reason, codec, playable, size, contacts}
     dry_run=True の場合は動画・静止画を出力せず、追跡と接地検出のみ行う。
+    write_video=False の場合は解析動画だけを書き出さない（接地瞬間のキャプチャは従来どおり作る）。
     """
     import cv2
 
@@ -828,7 +830,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                     _draw_person(disp, lms, TARGET_COLOR, 2)
                     _draw_ankles(disp, lms, ground_y_normalized, ground_tol)
                     _label(disp, "TARGET", (10, 22), TARGET_COLOR)
-                if writer is None:
+                if write_video and writer is None:
                     size = (disp.shape[1], disp.shape[0])
                     out_path = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4").name
                     for cc in ("avc1", "mp4v"):
@@ -839,7 +841,8 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                         w_.release()
                     if writer is None:
                         raise RuntimeError("動画書き出しを初期化できませんでした。")
-                writer.write(disp)
+                if writer is not None:
+                    writer.write(disp)
 
                 if touchdown_step is not None and len(captures) < max_captures:
                     cap_img = disp.copy()
@@ -920,5 +923,6 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         "playable": playable,
         "size": size,
         "contacts": [d["frame"] for d in summary_report],
+        "steps": summary_report,  # 歩ごとの角度・評価・原因・ドリル（画面表示用）
     }
     return out_path, report_text, extras
