@@ -424,7 +424,7 @@ def _draw_ankles(img, lms, ground_y, tol):
         if lms[i, 3] < 0.2:
             continue
         c = (int(lms[i, 0] * w), int(lms[i, 1] * h))
-        in_zone = lms[i, 1] > ground_y - tol
+        in_zone = ground_y is not None and lms[i, 1] > ground_y - tol
         if in_zone:
             cv2.circle(img, c, 9, (0, 0, 255), -1, cv2.LINE_AA)
         cv2.circle(img, c, 9, (0, 255, 255), 2, cv2.LINE_AA)
@@ -447,7 +447,8 @@ def render_preview(frame_bgr, people, target_idx, ground_y, tol, frame_idx, in_r
 
     img = frame_bgr.copy()
     h, w = img.shape[:2]
-    _draw_ground(img, ground_y, tol)
+    if ground_y is not None:  # None = 地面は自動検出（プレビューには描かない）
+        _draw_ground(img, ground_y, tol)
     for i, p in enumerate(people):
         is_t = (i == target_idx)
         _draw_person(img, p, TARGET_COLOR if is_t else OTHER_COLOR, 3 if is_t else 1)
@@ -673,17 +674,152 @@ def _reencode_h264(path):
         return path, False
 
 
+# ----------------------------------------------------------------------
+# 接地区間の検出と「体が最も一直線になった瞬間」の選択
+# ----------------------------------------------------------------------
+# 各側の (肩, 腰, 膝, 足首, かかと, つま先) のランドマーク番号
+_SIDE_IDX = {"Left": (11, 23, 25, 27, 29, 31), "Right": (12, 24, 26, 28, 30, 32)}
+
+
+def _foot_point(lms, side):
+    """足の最も低い点（足首・かかと・つま先のうち一番下）の (x, y)。見えなければ None。"""
+    _, _, _, a, h, t = _SIDE_IDX[side]
+    pts = [(float(lms[i, 0]), float(lms[i, 1])) for i in (a, h, t) if lms[i, 3] >= 0.2]
+    if not pts:
+        return None
+    return float(np.mean([p[0] for p in pts])), max(p[1] for p in pts)
+
+
+def _lower_foot(lms):
+    """低い方の足 (side, x, y)。自動の地面検出で使う。"""
+    fl, fr = _foot_point(lms, "Left"), _foot_point(lms, "Right")
+    if fl is None and fr is None:
+        return None
+    if fr is None or (fl is not None and fl[1] >= fr[1]):
+        return "Left", fl[0], fl[1]
+    return "Right", fr[0], fr[1]
+
+
+def _lower_ankle(lms):
+    """低い方の足首 (side, x, y)。手動の地面（緑のライン）で使う。"""
+    c = [(s, float(lms[i, 0]), float(lms[i, 1])) for s, i in (("Left", 27), ("Right", 28)) if lms[i, 3] >= 0.2]
+    return max(c, key=lambda t: t[2]) if c else None
+
+
+def joint_angles(lms, side, aspect):
+    """膝角度・体幹角度・信頼度・曲がり具合(一直線からのずれ)を返す。
+    座標は画面の縦横比を戻してから計算する（横長動画で角度がゆがまないように）。"""
+    s, h, k, a = _SIDE_IDX[side][:4]
+    S, Hp, K, A = ((float(lms[i, 0]) * aspect, float(lms[i, 1])) for i in (s, h, k, a))
+    knee = calculate_angle(Hp, K, A)
+    hip = calculate_angle(S, Hp, K)
+    vis = float(min(lms[i, 3] for i in (s, h, k, a)))
+    # 一直線からのずれ: 腰と膝が「肩と足首を結ぶ線」からどれだけ離れているか（体の長さで割る。0 = 完全に一直線）
+    sx, sy = A[0] - S[0], A[1] - S[1]
+    length = math.hypot(sx, sy) or 1e-6
+
+    def dist(P):
+        return abs(sx * (P[1] - S[1]) - sy * (P[0] - S[0])) / length
+
+    return knee, hip, vis, (dist(Hp) + dist(K)) / length
+
+
+def detect_stances(rec, fps, ground_y=None, tol=0.05, final=False):
+    """ターゲットが接地している区間（着地〜離地）を検出する。
+    rec = [(frame idx, landmarks)]。ground_y=None なら地面を足の最も低い点の動きから自動で推定する。"""
+    n = len(rec)
+    if n == 0:
+        return []
+    if ground_y is None:
+        feet = [_lower_foot(l) for _, l in rec]
+        ys = np.array([f[2] if f else np.nan for f in feet], dtype=float)
+        half = max(3, int(round(fps * 0.3)))  # 前後0.3秒（必ず1回以上の接地を含む長さ）
+        grounded = []
+        for i in range(n):
+            w = ys[max(0, i - half): i + half + 1]
+            w = w[~np.isnan(w)]
+            if feet[i] is None or len(w) < 3:
+                grounded.append(False)
+                continue
+            ground = float(np.percentile(w, 85))  # その時間帯の「足の一番低い位置」= 地面
+            margin = max(0.012, 0.06 * (person_height(rec[i][1]) or 0.3))  # 身長の約6%
+            grounded.append(feet[i][2] >= ground - margin)
+        safe = n - 1 - (0 if final else half)
+    else:
+        feet = [_lower_ankle(l) for _, l in rec]
+        grounded = [f is not None and f[2] > ground_y - tol for f in feet]
+        safe = n - 1
+
+    segs, cur = [], None
+    for i in range(n):
+        if not grounded[i]:
+            continue
+        side, x, _ = feet[i]
+        idx = rec[i][0]
+        h = person_height(rec[i][1]) or 0.3
+        # 1フレームの取りこぼしは同じ接地とみなす。足の位置が大きく前に移ったら次の一歩
+        if cur is not None and idx - rec[cur["pos"][-1]][0] <= 2 and abs(x - cur["x"]) < 0.25 * h:
+            cur["pos"].append(i)
+            cur["sides"].append(side)
+            cur["x"] = x
+        else:
+            cur = {"pos": [i], "sides": [side], "x": x}
+            segs.append(cur)
+    for sg in segs:
+        sg["complete"] = final or sg["pos"][-1] + 2 <= safe
+    return segs
+
+
+def _build_steps(segs, rec, aspect):
+    """接地区間ごとに、体が最も一直線になったフレームを選んで角度を評価する。"""
+    steps, skipped = [], []
+    for sg in segs:
+        if not sg["complete"]:
+            continue
+        if sg["pos"][0] == 0:
+            continue  # 追跡を始めた時点ですでに接地中（着地の瞬間が見えていない）の接地は数えない
+        best = None
+        for i, side in zip(sg["pos"], sg["sides"]):
+            idx, lms = rec[i]
+            knee, hip, vis, bend = joint_angles(lms, side, aspect)
+            # 明らかな誤検出（極端な角度・低信頼）だけ除外
+            if vis >= 0.3 and 90 <= knee <= 180 and 110 <= hip <= 180:
+                if best is None or bend < best[0]:
+                    best = (bend, idx, side, knee, hip)
+        td, to = rec[sg["pos"][0]][0], rec[sg["pos"][-1]][0]
+        if best is None:
+            skipped.append(td)
+            continue
+        bend, idx, side, knee, hip = best
+        k_eval, k_res, k_drill = evaluate_knee(knee)
+        h_eval, h_res, h_drill = evaluate_hip(hip)
+        steps.append({
+            "step": len(steps) + 1, "frame": idx, "touchdown": td, "toeoff": to, "leg": side,
+            "knee_ang": knee, "knee_eval": k_eval, "knee_res": k_res, "knee_drill": k_drill,
+            "hip_ang": hip, "hip_eval": h_eval, "hip_res": h_res, "hip_drill": h_drill,
+            "bend": round(float(bend), 4),
+        })
+    return steps, skipped
+
+
 def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end_frame=None,
                    target_point=None, ground_tol=0.05, max_width=640, dry_run=False,
                    progress_callback=None, max_captures=40, strictness="標準", max_steps=3, model="full",
-                   write_video=True):
+                   write_video=True, max_frames=1500):
     """
     戻り値: (output_video_path or None, report_text, extras)
-      extras = {captures, thumbs, trajectory, track, lock_start, lock_end, end_reason, codec, playable, size, contacts}
+      extras = {captures, thumbs, trajectory, track, lock_start, lock_end, end_reason, codec, playable, size,
+                contacts, steps}
+    ground_y_normalized=None のときは、地面を走者の足の動きから自動で検出する（推奨）。
+    数値のときは、その高さ（±ground_tol）を地面として使う（手動指定）。
+    各接地区間（着地〜離地）の中で、肩・腰・膝・足首が最も一直線になった瞬間の角度を計測する。
     dry_run=True の場合は動画・静止画を出力せず、追跡と接地検出のみ行う。
-    write_video=False の場合は解析動画だけを書き出さない（接地瞬間のキャプチャは従来どおり作る）。
+    write_video=False の場合は解析動画だけを書き出さない（接地のキャプチャは作る）。
     """
     import cv2
+
+    auto_ground = ground_y_normalized is None
+    gy, tol = (None, ground_tol) if auto_ground else (float(ground_y_normalized), float(ground_tol))
 
     info = get_video_info(input_video_path)
     fps = info["fps"]
@@ -709,11 +845,10 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     thumbs = []
     trajectory = []
     track = {}
-    summary_report = []
-    skipped = []
+    rec = []          # [(frame idx, landmarks)] ターゲットが取れたフレームだけ
+    frames_jpg = {}   # frame idx -> 描画前の縮小フレーム(JPEG)。計測フレームのキャプチャ作成用
+    aspect = 16 / 9.0
 
-    grounded = False
-    air_frames = 0
     lock_start = None
     lock_end = None
     end_reason = "指定した終了フレームまで解析しました"
@@ -721,6 +856,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     n_done = 0
     n_matched = 0
     thumb_step = max(1, int(fps * 0.2))
+    check_every = max(1, int(round(fps / 30.0)))
     n_all = end_frame - start_frame + 1
 
     try:
@@ -732,6 +868,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 break
             img = resize_frame(raw, max_width)  # 表示・描画・全体検出用 (縮小)。切り出し検出は元解像度の raw から行う
             H, W = img.shape[:2]
+            aspect = W / float(H)
 
             ts = max(int(n_done * 1000 / fps), last_ts + 1)
             last_ts = ts
@@ -772,7 +909,6 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                     end_reason += f"（最後に検出: フレーム {lock_end}）"
                 break
 
-            touchdown_step = None
             ankle_y_val = None
             if lms is not None:
                 if lock_start is None:
@@ -780,57 +916,27 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 lock_end = idx
                 track[idx] = person_center(lms)
                 ankle_y_val = lowest_ankle_y(lms)
-
                 if n_matched % thumb_step == 0 and len(thumbs) < 30:
                     tb = _make_thumb(img, lms)  # 描画前の画像から切り抜く
                     if tb is not None:
                         thumbs.append((idx, tb))
                 n_matched += 1
-
-                # 足首が低い(=接地側)の脚を採用
-                if lms[27, 1] >= lms[28, 1]:
-                    side, sh, hp, kn, an = "Left", lms[11], lms[23], lms[25], lms[27]
-                else:
-                    side, sh, hp, kn, an = "Right", lms[12], lms[24], lms[26], lms[28]
-
-                if an[3] >= 0.2:
-                    if an[1] > ground_y_normalized - ground_tol:
-                        air_frames = 0
-                        if not grounded:
-                            grounded = True
-                            knee_angle = calculate_angle(hp, kn, an)
-                            hip_angle = calculate_angle(sh, hp, kn)
-                            vis_ok = min(sh[3], hp[3], kn[3], an[3]) >= 0.3
-                            # 緩いフィルター: 明らかな誤検出(極端な角度・低信頼)のみ除外
-                            plausible = vis_ok and 90 <= knee_angle <= 180 and 110 <= hip_angle <= 180
-                            if plausible:
-                                k_eval, k_res, k_drill = evaluate_knee(knee_angle)
-                                h_eval, h_res, h_drill = evaluate_hip(hip_angle)
-                                summary_report.append({
-                                    "step": len(summary_report) + 1, "frame": idx, "leg": side,
-                                    "knee_ang": knee_angle, "knee_eval": k_eval,
-                                    "knee_res": k_res, "knee_drill": k_drill,
-                                    "hip_ang": hip_angle, "hip_eval": h_eval,
-                                    "hip_res": h_res, "hip_drill": h_drill,
-                                })
-                                touchdown_step = summary_report[-1]
-                            else:
-                                skipped.append(idx)
-                    else:
-                        air_frames += 1
-                        if air_frames >= 2:
-                            grounded = False
-
+                if not dry_run:
+                    ok_j, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    if ok_j:
+                        frames_jpg[idx] = buf.tobytes()
+                rec.append((idx, lms))
             trajectory.append((idx, ankle_y_val))
 
-            if not dry_run:
-                disp = img  # 縮小済みフレームをそのまま加工
-                _draw_ground(disp, ground_y_normalized, ground_tol)
+            if not dry_run and write_video:
+                disp = img  # 縮小済みフレームをそのまま加工（JPEG保存の後なので保存画像には影響しない）
+                if not auto_ground:
+                    _draw_ground(disp, gy, tol)
                 if lms is not None:  # ターゲット以外は描画もしない
                     _draw_person(disp, lms, TARGET_COLOR, 2)
-                    _draw_ankles(disp, lms, ground_y_normalized, ground_tol)
+                    _draw_ankles(disp, lms, gy, tol)
                     _label(disp, "TARGET", (10, 22), TARGET_COLOR)
-                if write_video and writer is None:
+                if writer is None:
                     size = (disp.shape[1], disp.shape[0])
                     out_path = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4").name
                     for cc in ("avc1", "mp4v"):
@@ -841,26 +947,21 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                         w_.release()
                     if writer is None:
                         raise RuntimeError("動画書き出しを初期化できませんでした。")
-                if writer is not None:
-                    writer.write(disp)
-
-                if touchdown_step is not None and len(captures) < max_captures:
-                    cap_img = disp.copy()
-                    _label(cap_img, f"STEP {touchdown_step['step']} ({touchdown_step['leg']})  "
-                                    f"knee {touchdown_step['knee_ang']}  trunk {touchdown_step['hip_ang']}",
-                           (10, cap_img.shape[0] - 12), (0, 255, 255))
-                    ok_j, buf = cv2.imencode(".jpg", cap_img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                    if ok_j:
-                        captures.append((touchdown_step["step"], buf.tobytes(),
-                                         f"第{touchdown_step['step']}歩目 / Frame {idx} / {touchdown_step['leg']}脚"))
-
-            # 最初のN歩だけ解析して終了 (ロックした人の接地を max_steps 歩分取得したら打ち切り)
-            if max_steps and len(summary_report) >= max_steps:
-                end_reason = f"ロックした走者の最初の{max_steps}歩分の接地を取得したため解析を終了しました"
-                break
+                writer.write(disp)
 
             n_done += 1
             idx += 1
+
+            # 最初のN歩分の接地区間（離地まで）が取れたら打ち切り
+            if max_steps and rec and n_done % check_every == 0:
+                got, _ = _build_steps(detect_stances(rec, fps, gy, tol, final=False), rec, aspect)
+                if len(got) >= max_steps:
+                    end_reason = f"ロックした走者の最初の{max_steps}歩分の接地を取得したため解析を終了しました"
+                    break
+            if len(rec) >= max_frames:
+                end_reason = "解析できる長さの上限に達したため解析を終了しました"
+                break
+
             if n_done % 60 == 0:
                 gc.collect()
             if progress_callback and n_done % 5 == 0:
@@ -871,6 +972,39 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         if writer is not None:
             writer.release()
         gc.collect()
+
+    # ---- 接地区間ごとに「最も一直線な瞬間」を選ぶ ----
+    steps, skipped = _build_steps(detect_stances(rec, fps, gy, tol, final=True), rec, aspect)
+    if max_steps and len(steps) > max_steps:
+        steps = steps[:max_steps]
+    if max_steps and len(steps) >= max_steps:
+        skipped = [f for f in skipped if f < steps[-1]["touchdown"]]
+
+    # ---- 計測フレームのキャプチャ ----
+    if not dry_run:
+        rec_map = dict(rec)
+        for s in steps[:max_captures]:
+            jpg = frames_jpg.get(s["frame"])
+            if jpg is None:
+                continue
+            im = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            lms = rec_map[s["frame"]]
+            h_, w_ = im.shape[:2]
+            if not auto_ground:
+                _draw_ground(im, gy, tol)
+            sh, _, _, an = _SIDE_IDX[s["leg"]][:4]
+            # 肩〜足首を結ぶ線（「一直線」の基準線）
+            cv2.line(im, (int(lms[sh, 0] * w_), int(lms[sh, 1] * h_)), (int(lms[an, 0] * w_), int(lms[an, 1] * h_)),
+                     (255, 255, 255), 1, cv2.LINE_AA)
+            _draw_person(im, lms, TARGET_COLOR, 2)
+            _draw_ankles(im, lms, gy, tol)
+            _label(im, "TARGET", (10, 22), TARGET_COLOR)
+            _label(im, f"STEP {s['step']} ({s['leg']})  knee {s['knee_ang']}  trunk {s['hip_ang']}",
+                   (10, h_ - 12), (0, 255, 255))
+            ok_j, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if ok_j:
+                captures.append((s["step"], buf.tobytes(), f"第{s['step']}歩目 / Frame {s['frame']} / {s['leg']}脚"))
+    frames_jpg.clear()
 
     playable = False
     if out_path is not None:
@@ -884,6 +1018,8 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     report_text += "> 📌 **【ラルフ・マン エリート基準（比較用）】**\n"
     report_text += "> * **膝角度（接地時）:** `152〜155度` が理想\n"
     report_text += "> * **体幹角度（接地時）:** `170〜176度` が理想\n\n"
+    report_text += ("> 📐 **計測タイミング:** 各接地（着地〜離地）の中で、肩・腰・膝・足首が最も一直線になった瞬間\n"
+                    f"> * 地面: {'走者の足の動きから自動検出' if auto_ground else f'手動指定（高さ {gy:.3f}・幅 {tol:.3f}）'}\n\n")
     if lock_start is not None:
         report_text += (f"> 🎯 **解析対象:** 最初にロックオンした走者 1名のみ（フレーム {lock_start}〜{lock_end}）\n"
                         f"> * {end_reason}\n"
@@ -892,12 +1028,13 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         report_text += f"> ⚠️ ターゲットをロックオンできませんでした。{end_reason}\n\n"
     report_text += "---\n\n"
 
-    if len(summary_report) == 0:
+    if len(steps) == 0:
         report_text += "⚠️ **エリート基準の評価対象となる安定した接地データが検出されませんでした。**\n"
-        report_text += "\n接地ラインの位置・接地ゾーンの幅・解析範囲を調整して再実行してください。\n"
+        report_text += "\n解析を始める位置や、地面の設定（自動／手動）を見直して再実行してください。\n"
     else:
-        for data in summary_report:
-            report_text += f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / Frame {data['frame']}）**\n"
+        for data in steps:
+            report_text += (f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / 接地 Frame {data['touchdown']}〜"
+                            f"{data['toeoff']}、計測 Frame {data['frame']}）**\n")
             report_text += (f"* **膝角度:** `計測値 {data['knee_ang']}度` （基準: 152〜155度） "
                             f"-> **{data['knee_eval']}**\n")
             if data["knee_res"]:
@@ -908,8 +1045,8 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 report_text += f"  * *原因:* {data['hip_res']}\n  * *対策:* {data['hip_drill']}\n"
             report_text += "\n---\n"
     if skipped:
-        report_text += (f"\n※ 低信頼・極端な角度のため除外した接地候補: {len(skipped)}件 "
-                        f"（Frame {', '.join(map(str, skipped[:10]))}{' ...' if len(skipped) > 10 else ''}）\n")
+        report_text += (f"\n※ 低信頼・極端な角度のため計測できなかった接地: {len(skipped)}件 "
+                        f"（接地開始 Frame {', '.join(map(str, skipped[:10]))}{' ...' if len(skipped) > 10 else ''}）\n")
 
     extras = {
         "captures": captures,
@@ -922,7 +1059,9 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         "codec": codec_used,
         "playable": playable,
         "size": size,
-        "contacts": [d["frame"] for d in summary_report],
-        "steps": summary_report,  # 歩ごとの角度・評価・原因・ドリル（画面表示用）
+        "contacts": [d["frame"] for d in steps],
+        "touchdowns": [d["touchdown"] for d in steps],
+        "steps": steps,  # 歩ごとの接地区間・計測フレーム・角度・評価・原因・ドリル（画面表示用）
+        "auto_ground": auto_ground,
     }
     return out_path, report_text, extras
