@@ -320,7 +320,8 @@ def _metric(name, ideal, angle, ev, cause, drill):
 
 def _span(s):
     if "touchdown" in s:
-        return f'接地 F{s["touchdown"]}〜F{s["toeoff"]}　計測 F{s["frame"]}'
+        lean = f'（傾き {s["lean"]}°）' if "lean" in s else ""
+        return f'接地 F{s["touchdown"]}〜F{s["toeoff"]}　計測 F{s["frame"]}{lean}'
     return f'Frame {s["frame"]}'
 
 
@@ -346,7 +347,7 @@ def render_result(res):
     with head_l:
         st.markdown('<div class="res-title">診断結果</div>'
                     '<div class="res-sub">ラルフ・マンのエリート基準：膝 152〜155°　体幹 170〜176°'
-                    '<br>各接地の中で、体が最も一直線になった瞬間で計測</div>',
+                    '<br>各接地の中で、足首〜胸の線が地面に最も垂直になった瞬間で計測</div>',
                     unsafe_allow_html=True)
     with head_r:
         b1, b2, b3 = st.columns(3)
@@ -483,7 +484,7 @@ with left:
         else:
             legend += '<span><i class="y"></i>黄色の輪　足首の位置</span>'
         st.markdown(f'<div class="legend">{legend}</div>', unsafe_allow_html=True)
-        st.caption("各接地（着地〜離地）の中で、肩・腰・膝・足首が最も一直線になった瞬間の角度を計測します。"
+        st.caption("各接地（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間の角度を計測します。"
                    + ("足首が緑の帯に入っている間を「接地」とみなします。" if manual else ""))
 
 # ----------------------------------------------------------------------
