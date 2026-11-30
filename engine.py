@@ -675,7 +675,7 @@ def _reencode_h264(path):
 
 
 # ----------------------------------------------------------------------
-# 接地区間の検出と「体が最も一直線になった瞬間」の選択
+# 接地区間の検出と「足首〜胸の線が地面に最も垂直になった瞬間」の選択
 # ----------------------------------------------------------------------
 # 各側の (肩, 腰, 膝, 足首, かかと, つま先) のランドマーク番号
 _SIDE_IDX = {"Left": (11, 23, 25, 27, 29, 31), "Right": (12, 24, 26, 28, 30, 32)}
@@ -770,34 +770,98 @@ def detect_stances(rec, fps, ground_y=None, tol=0.05, final=False):
     return segs
 
 
-def _build_steps(segs, rec, aspect):
-    """接地区間ごとに、体が最も一直線になったフレームを選んで角度を評価する。"""
+def chest_point(lms, aspect):
+    """胸の位置（両肩の中点から腰の中点へ 1/4 下がった点）。縦横比を戻した座標で返す。"""
+    sh = lms[[11, 12], :2].mean(axis=0)
+    hp = lms[[23, 24], :2].mean(axis=0)
+    c = sh + 0.25 * (hp - sh)
+    return float(c[0]) * aspect, float(c[1])
+
+
+def lean_from_vertical(lms, side, aspect, ground_angle=0.0):
+    """足首→胸の線が、地面に垂直な方向から何度傾いているか（符号付き・度）。0° = 地面に垂直。
+    ground_angle は画面上での地面の傾き（ラジアン。右下がりが正）。"""
+    a = _SIDE_IDX[side][3]
+    ax, ay = float(lms[a, 0]) * aspect, float(lms[a, 1])
+    cx, cy = chest_point(lms, aspect)
+    vx, vy = cx - ax, cy - ay
+    gx, gy = math.cos(ground_angle), math.sin(ground_angle)   # 地面の向き
+    nx, ny = gy, -gx                                          # 地面に垂直・上向き
+    return math.degrees(math.atan2(vx * gx + vy * gy, vx * nx + vy * ny))
+
+
+def estimate_ground_angle(segs, rec, aspect):
+    """各接地の足の最も低い点を結んで、画面上の地面の傾きを推定する（±10° まで。推定できなければ 0）。"""
+    pts = []
+    for sg in segs:
+        fp = [_foot_point(rec[i][1], s) for i, s in zip(sg["pos"], sg["sides"])]
+        fp = [p for p in fp if p is not None]
+        if fp:
+            pts.append((float(np.median([p[0] for p in fp])) * aspect, float(np.median([p[1] for p in fp]))))
+    if len(pts) < 2:
+        return 0.0
+    xs, ys = np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+    if xs.max() - xs.min() < 0.3:   # 横方向に十分離れていないと傾きは決められない
+        return 0.0
+    slope = float(np.polyfit(xs, ys, 1)[0])
+    return max(-math.radians(10), min(math.radians(10), math.atan(slope)))
+
+
+def _pick_vertical_frame(cands):
+    """cands = [(位置, 傾き°)]（接地中の時間順）。傾きの変化に直線を当てはめ、0°（垂直）を通る時点に
+    最も近いフレームを選ぶ。1フレームずつの骨格のぶれに左右されにくい。"""
+    if len(cands) <= 2:
+        return min(cands, key=lambda c: abs(c[1]))[0]
+    t = np.array([c[0] for c in cands], dtype=float)
+    v = np.array([c[1] for c in cands], dtype=float)
+    keep = np.ones(len(t), bool)
+    for _ in range(2):   # 外れ値（大きく外れたフレーム）を除いて当てはめ直す
+        k, b = np.polyfit(t[keep], v[keep], 1)
+        res = np.abs(v - (k * t + b))
+        mad = float(np.median(res[keep])) or 1e-6
+        new_keep = res <= max(3.0 * mad, 2.0)
+        if new_keep.sum() < 2 or (new_keep == keep).all():
+            break
+        keep = new_keep
+    if abs(k) < 1e-6:
+        target = t[keep][np.argmin(np.abs(v[keep]))]
+    else:
+        target = min(max(-b / k, t.min()), t.max())   # 垂直を通る時点（接地区間の外なら端）
+    return int(cands[int(np.argmin(np.abs(t - target)))][0])
+
+
+def _build_steps(segs, rec, aspect, ground_angle=None):
+    """接地区間ごとに、足首〜胸の線が地面に最も垂直になったフレームを選んで角度を評価する。"""
+    if ground_angle is None:
+        ground_angle = estimate_ground_angle(segs, rec, aspect)
     steps, skipped = [], []
     for sg in segs:
         if not sg["complete"]:
             continue
         if sg["pos"][0] == 0:
             continue  # 追跡を始めた時点ですでに接地中（着地の瞬間が見えていない）の接地は数えない
-        best = None
-        for i, side in zip(sg["pos"], sg["sides"]):
+        cands, info = [], {}
+        for j, (i, side) in enumerate(zip(sg["pos"], sg["sides"])):
             idx, lms = rec[i]
             knee, hip, vis, bend = joint_angles(lms, side, aspect)
             # 明らかな誤検出（極端な角度・低信頼）だけ除外
             if vis >= 0.3 and 90 <= knee <= 180 and 110 <= hip <= 180:
-                if best is None or bend < best[0]:
-                    best = (bend, idx, side, knee, hip)
+                lean = lean_from_vertical(lms, side, aspect, ground_angle)
+                cands.append((idx, lean))
+                info[idx] = (side, knee, hip, bend, lean)
         td, to = rec[sg["pos"][0]][0], rec[sg["pos"][-1]][0]
-        if best is None:
+        if not cands:
             skipped.append(td)
             continue
-        bend, idx, side, knee, hip = best
+        idx = _pick_vertical_frame(cands)
+        side, knee, hip, bend, lean = info[idx]
         k_eval, k_res, k_drill = evaluate_knee(knee)
         h_eval, h_res, h_drill = evaluate_hip(hip)
         steps.append({
             "step": len(steps) + 1, "frame": idx, "touchdown": td, "toeoff": to, "leg": side,
             "knee_ang": knee, "knee_eval": k_eval, "knee_res": k_res, "knee_drill": k_drill,
             "hip_ang": hip, "hip_eval": h_eval, "hip_res": h_res, "hip_drill": h_drill,
-            "bend": round(float(bend), 4),
+            "lean": round(abs(float(lean)), 1), "bend": round(float(bend), 4),
         })
     return steps, skipped
 
@@ -812,7 +876,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 contacts, steps}
     ground_y_normalized=None のときは、地面を走者の足の動きから自動で検出する（推奨）。
     数値のときは、その高さ（±ground_tol）を地面として使う（手動指定）。
-    各接地区間（着地〜離地）の中で、肩・腰・膝・足首が最も一直線になった瞬間の角度を計測する。
+    各接地区間（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間の角度を計測する。
     dry_run=True の場合は動画・静止画を出力せず、追跡と接地検出のみ行う。
     write_video=False の場合は解析動画だけを書き出さない（接地のキャプチャは作る）。
     """
@@ -954,7 +1018,8 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
 
             # 最初のN歩分の接地区間（離地まで）が取れたら打ち切り
             if max_steps and rec and n_done % check_every == 0:
-                got, _ = _build_steps(detect_stances(rec, fps, gy, tol, final=False), rec, aspect)
+                got, _ = _build_steps(detect_stances(rec, fps, gy, tol, final=False), rec, aspect,
+                                      None if auto_ground else 0.0)
                 if len(got) >= max_steps:
                     end_reason = f"ロックした走者の最初の{max_steps}歩分の接地を取得したため解析を終了しました"
                     break
@@ -973,8 +1038,10 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
             writer.release()
         gc.collect()
 
-    # ---- 接地区間ごとに「最も一直線な瞬間」を選ぶ ----
-    steps, skipped = _build_steps(detect_stances(rec, fps, gy, tol, final=True), rec, aspect)
+    # ---- 接地区間ごとに「足首〜胸の線が地面に最も垂直な瞬間」を選ぶ ----
+    segs_final = detect_stances(rec, fps, gy, tol, final=True)
+    ground_angle = estimate_ground_angle(segs_final, rec, aspect) if auto_ground else 0.0
+    steps, skipped = _build_steps(segs_final, rec, aspect, ground_angle)
     if max_steps and len(steps) > max_steps:
         steps = steps[:max_steps]
     if max_steps and len(steps) >= max_steps:
@@ -992,10 +1059,12 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
             h_, w_ = im.shape[:2]
             if not auto_ground:
                 _draw_ground(im, gy, tol)
-            sh, _, _, an = _SIDE_IDX[s["leg"]][:4]
-            # 肩〜足首を結ぶ線（「一直線」の基準線）
-            cv2.line(im, (int(lms[sh, 0] * w_), int(lms[sh, 1] * h_)), (int(lms[an, 0] * w_), int(lms[an, 1] * h_)),
-                     (255, 255, 255), 1, cv2.LINE_AA)
+            an = _SIDE_IDX[s["leg"]][3]
+            cx_, cy_ = chest_point(lms, 1.0)
+            # 足首〜胸を結ぶ線（この線が地面に最も垂直になった瞬間を計測している）
+            cv2.line(im, (int(lms[an, 0] * w_), int(lms[an, 1] * h_)), (int(cx_ * w_), int(cy_ * h_)),
+                     (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.circle(im, (int(cx_ * w_), int(cy_ * h_)), 4, (255, 255, 255), -1, cv2.LINE_AA)
             _draw_person(im, lms, TARGET_COLOR, 2)
             _draw_ankles(im, lms, gy, tol)
             _label(im, "TARGET", (10, 22), TARGET_COLOR)
@@ -1018,7 +1087,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     report_text += "> 📌 **【ラルフ・マン エリート基準（比較用）】**\n"
     report_text += "> * **膝角度（接地時）:** `152〜155度` が理想\n"
     report_text += "> * **体幹角度（接地時）:** `170〜176度` が理想\n\n"
-    report_text += ("> 📐 **計測タイミング:** 各接地（着地〜離地）の中で、肩・腰・膝・足首が最も一直線になった瞬間\n"
+    report_text += ("> 📐 **計測タイミング:** 各接地（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間\n"
                     f"> * 地面: {'走者の足の動きから自動検出' if auto_ground else f'手動指定（高さ {gy:.3f}・幅 {tol:.3f}）'}\n\n")
     if lock_start is not None:
         report_text += (f"> 🎯 **解析対象:** 最初にロックオンした走者 1名のみ（フレーム {lock_start}〜{lock_end}）\n"
@@ -1034,7 +1103,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     else:
         for data in steps:
             report_text += (f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / 接地 Frame {data['touchdown']}〜"
-                            f"{data['toeoff']}、計測 Frame {data['frame']}）**\n")
+                            f"{data['toeoff']}、計測 Frame {data['frame']}・足首〜胸の傾き {data['lean']}度）**\n")
             report_text += (f"* **膝角度:** `計測値 {data['knee_ang']}度` （基準: 152〜155度） "
                             f"-> **{data['knee_eval']}**\n")
             if data["knee_res"]:
