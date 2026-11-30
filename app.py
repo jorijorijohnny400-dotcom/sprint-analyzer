@@ -127,7 +127,7 @@ hr{ border:none; height:1px; background:var(--line) !important; margin:1.4rem 0 
 .legend{ display:flex; flex-wrap:wrap; gap:.45rem; margin:.65rem 0 .2rem; }
 .legend span{ display:inline-flex; align-items:center; gap:.45rem; padding:.3rem .75rem; border-radius:999px; font-size:.84rem; background:var(--fill); color:var(--ink); }
 .legend i{ width:.7rem; height:.7rem; border-radius:50%; display:inline-block; }
-.legend .o{ background:#ff8c00; } .legend .g0{ background:#a1a1a6; } .legend .g1{ background:#34c759; } .legend .r{ background:#ff3b30; }
+.legend .o{ background:#ff8c00; } .legend .g0{ background:#a1a1a6; } .legend .g1{ background:#34c759; } .legend .r{ background:#ff3b30; } .legend .y{ background:transparent; box-shadow:inset 0 0 0 2px #ffcc00; }
 
 /* ---- 結果ページ ---- */
 .res-title{ font-size:1.9rem; font-weight:700; letter-spacing:-.022em; line-height:1.2; color:var(--ink); }
@@ -208,7 +208,7 @@ inject_css()
 
 # ページ（setup = 設定と解析 / result = 診断結果）
 # 結果ページでは設定用のスライダーを表示しないため、値が消えないよう明示的に保持する
-for _k in ("start_f", "ground_y", "tol"):
+for _k in ("start_f", "ground_y", "tol", "manual_ground"):
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
 if st.session_state.get("page") == "result" and not st.session_state.get("result"):
@@ -318,13 +318,19 @@ def _metric(name, ideal, angle, ev, cause, drill):
             f'<div class="m-value">{int(angle)}°</div>{_pill(ev)}{note}</div>')
 
 
+def _span(s):
+    if "touchdown" in s:
+        return f'接地 F{s["touchdown"]}〜F{s["toeoff"]}　計測 F{s["frame"]}'
+    return f'Frame {s["frame"]}'
+
+
 def _step_row(s, jpg):
     img = (f'<img alt="第{s["step"]}歩目の接地" src="data:image/jpeg;base64,{base64.b64encode(jpg).decode()}">'
            if jpg else '<div class="noimg"></div>')
     return (
         f'<div class="step-row">{img}<div>'
         f'<div class="step-head"><span class="step-no">{s["step"]}歩目</span>'
-        f'<span class="step-meta">{_LEG.get(s["leg"], s["leg"])}　Frame {s["frame"]}</span></div>'
+        f'<span class="step-meta">{_LEG.get(s["leg"], s["leg"])}　{_span(s)}</span></div>'
         f'<div class="metrics">'
         + _metric("膝角度", "152〜155°", s["knee_ang"], s["knee_eval"], s["knee_res"], s["knee_drill"])
         + _metric("体幹角度", "170〜176°", s["hip_ang"], s["hip_eval"], s["hip_res"], s["hip_drill"])
@@ -339,7 +345,8 @@ def render_result(res):
     head_l, head_r = columns([1, 1], vertical_alignment="center")
     with head_l:
         st.markdown('<div class="res-title">診断結果</div>'
-                    '<div class="res-sub">ラルフ・マンのエリート基準：膝 152〜155°　体幹 170〜176°</div>',
+                    '<div class="res-sub">ラルフ・マンのエリート基準：膝 152〜155°　体幹 170〜176°'
+                    '<br>各接地の中で、体が最も一直線になった瞬間で計測</div>',
                     unsafe_allow_html=True)
     with head_r:
         b1, b2, b3 = st.columns(3)
@@ -369,8 +376,8 @@ def render_result(res):
             st.image(jpg, caption=cap_text, **STRETCH)
         return
     if not steps:
-        st.warning("接地を検出できませんでした。「設定に戻る」から、緑のラインの高さや「接地とみなす幅」、"
-                   "解析を始める位置を見直してください。")
+        st.warning("接地を検出できませんでした。「設定に戻る」から、解析を始める位置を見直すか、"
+                   "地面を手動で指定してみてください。")
         return
 
     caps = {c[0]: c[1] for c in ex.get("captures", [])}
@@ -450,11 +457,17 @@ with right:
             target_point = engine.person_center(people[t_idx])
 
     with st.container(border=True):
-        card_title("C", "地面の高さ（緑のライン）")
-        st.slider("緑のラインを、走者の足元の高さに合わせる", 0.30, 0.99, step=0.005, key="ground_y")
-        st.slider("接地とみなす幅（広いほど接地を拾いやすい）", 0.02, 0.15, step=0.005, key="tol")
+        card_title("C", "地面")
+        manual = st.checkbox("地面の高さを手動で指定する", key="manual_ground")
+        if manual:
+            st.slider("緑のラインを、走者の足元の高さに合わせる", 0.30, 0.99, step=0.005, key="ground_y")
+            st.slider("接地とみなす幅（広いほど接地を拾いやすい）", 0.02, 0.15, step=0.005, key="tol")
+        else:
+            st.caption("地面は、解析中に走者のかかと・つま先の動きから自動で見つけます。"
+                       "うまく接地が取れないときだけ、手動で指定してください。")
 
-ground_y = st.session_state["ground_y"]
+manual = bool(st.session_state.get("manual_ground"))
+ground_y = st.session_state["ground_y"] if manual else None   # None = 自動検出
 tol = st.session_state["tol"]
 
 # --- 左: プレビュー ---
@@ -462,15 +475,16 @@ with left:
     if frame is not None:
         img = engine.render_preview(frame, people, t_idx, ground_y, tol, start_f, None)
         st.image(img, **STRETCH)
-        st.markdown(
-            '<div class="legend">'
-            '<span><i class="o"></i>オレンジ　追跡する走者</span>'
-            '<span><i class="g0"></i>グレー(IGNORE)　無視する人</span>'
-            '<span><i class="g1"></i>緑の帯　接地とみなす高さ</span>'
-            '<span><i class="r"></i>赤丸　帯に入った足首</span>'
-            '</div>', unsafe_allow_html=True)
-        st.caption("足首が緑の帯に入った瞬間を「接地」として判定します。"
-                   "走者の足が着地する高さに、帯の中心の線が来るように調整してください。")
+        legend = ('<span><i class="o"></i>オレンジ　追跡する走者</span>'
+                  '<span><i class="g0"></i>グレー(IGNORE)　無視する人</span>')
+        if manual:
+            legend += ('<span><i class="g1"></i>緑の帯　接地とみなす高さ</span>'
+                       '<span><i class="r"></i>赤丸　帯に入った足首</span>')
+        else:
+            legend += '<span><i class="y"></i>黄色の輪　足首の位置</span>'
+        st.markdown(f'<div class="legend">{legend}</div>', unsafe_allow_html=True)
+        st.caption("各接地（着地〜離地）の中で、肩・腰・膝・足首が最も一直線になった瞬間の角度を計測します。"
+                   + ("足首が緑の帯に入っている間を「接地」とみなします。" if manual else ""))
 
 # ----------------------------------------------------------------------
 # ステップ3: 解析（終わったら結果ページへ）
