@@ -57,7 +57,7 @@ html, body, .stApp{
 }
 .stApp{ background:var(--bg); }
 [data-testid="stAppViewContainer"], [data-testid="stMain"], section.main, [data-testid="stHeader"]{ background:transparent; }
-[data-testid="stMainBlockContainer"], .block-container{ max-width:1120px; padding-top:2.2rem; padding-bottom:1rem; }
+[data-testid="stMainBlockContainer"], .block-container{ max-width:1120px; padding-top:1.9rem; padding-bottom:1rem; }
 footer, [data-testid="stFooter"]{ visibility:hidden; }
 [data-testid="stHeaderActionElements"]{ display:none; }
 .st-key-hidden_uploader{ display:none !important; }
@@ -132,30 +132,37 @@ hr{ border:none; height:1px; background:var(--line) !important; margin:1.4rem 0 
 /* ---- 結果ページ ---- */
 .res-title{ font-size:1.9rem; font-weight:700; letter-spacing:-.022em; line-height:1.2; color:var(--ink); }
 .res-sub{ font-size:.92rem; color:var(--ink-2); margin-top:.25rem; }
+.st-key-res_actions button{ padding-left:.6rem !important; padding-right:.6rem !important; }
 .step-row{
-  display:grid; grid-template-columns:minmax(0,300px) minmax(0,1fr); gap:20px; align-items:center;
+  display:grid; grid-template-columns:minmax(0,420px) minmax(0,1fr); gap:18px; align-items:center;
   background:var(--card); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow);
-  padding:10px 16px 10px 10px; margin:0 0 10px;
+  padding:8px 14px 8px 8px; margin:0 0 7px;
 }
-.step-row img{ width:100%; display:block; border-radius:11px; }
-.step-row .noimg{ aspect-ratio:16/9; border-radius:11px; background:var(--fill); }
-.step-head{ display:flex; align-items:baseline; gap:.6rem; margin-bottom:.45rem; }
-.step-no{ font-size:1.1rem; font-weight:700; letter-spacing:-.01em; color:var(--ink); }
-.step-meta{ font-size:.85rem; color:var(--ink-2); }
-.metrics{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-.metric{ background:var(--fill); border-radius:13px; padding:.5rem .75rem .55rem; }
-.m-top{ display:flex; justify-content:space-between; gap:.5rem; font-size:.78rem; color:var(--ink-2); }
-.m-value{ font-size:1.75rem; font-weight:700; letter-spacing:-.02em; line-height:1.15; color:var(--ink); font-variant-numeric:tabular-nums; margin:.1rem 0 .25rem; }
-.pill{ display:inline-block; padding:.1rem .55rem; border-radius:999px; font-size:.74rem; font-weight:650; }
+.shots{ display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+.shots figure{ margin:0; }
+.shots img{ width:100%; display:block; border-radius:10px; }
+.shots .noimg{ aspect-ratio:16/9; border-radius:10px; background:var(--fill); }
+.shots figcaption{ font-size:.72rem; color:var(--ink-2); margin-top:.2rem; text-align:center; }
+.step-head{ display:flex; align-items:baseline; gap:.6rem; margin-bottom:.4rem; }
+.step-no{ font-size:1.05rem; font-weight:700; letter-spacing:-.01em; color:var(--ink); }
+.step-meta{ font-size:.82rem; color:var(--ink-2); }
+.metrics{ display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:7px; }
+.metric{ background:var(--fill); border-radius:12px; padding:.4rem .6rem .45rem; }
+.m-name{ font-size:.76rem; font-weight:600; color:var(--ink); }
+.m-ideal{ font-size:.68rem; color:var(--ink-2); }
+.m-line{ display:flex; flex-wrap:wrap; align-items:center; gap:.2rem .45rem; margin:.15rem 0 .05rem; }
+.m-value{ font-size:1.3rem; font-weight:700; letter-spacing:-.02em; line-height:1.2; color:var(--ink); font-variant-numeric:tabular-nums; }
+.m-sub{ font-size:.68rem; color:var(--ink-2); }
+.advice{ margin-top:.45rem; font-size:.76rem; line-height:1.55; color:var(--ink-2); }
+.advice b{ color:var(--ink); font-weight:600; }
+.pill{ display:inline-block; padding:.08rem .5rem; border-radius:999px; font-size:.7rem; font-weight:650; }
 .pill.ok{ background:var(--ok-bg); color:var(--ok); } .pill.warn{ background:var(--warn-bg); color:var(--warn); }
-.m-note{ font-size:.78rem; line-height:1.45; color:var(--ink-2); margin-top:.3rem; }
-.m-note b{ color:var(--ink); font-weight:600; }
 
 @media (max-width:760px){
   h1{ font-size:1.8rem !important; }
   [data-testid="stMainBlockContainer"], .block-container{ padding-left:1rem; padding-right:1rem; padding-top:1.6rem; }
   .step-row{ grid-template-columns:1fr; padding:10px; }
-  .metrics{ grid-template-columns:1fr; }
+  .metrics{ grid-template-columns:1fr 1fr; }
 }
 @media (prefers-reduced-motion:reduce){ *{ transition:none !important; } }
 """
@@ -308,34 +315,44 @@ def _pill(ev):
     return f'<span class="pill {cls}">{html.escape(label)}</span>'
 
 
-def _metric(name, ideal, angle, ev, cause, drill):
-    if cause:
-        note = (f'<div class="m-note"><b>原因</b>　{html.escape(cause)}<br>'
-                f'<b>ドリル</b>　{html.escape(drill)}</div>')
-    else:
-        note = '<div class="m-note">エリート基準の範囲内です</div>'
-    return (f'<div class="metric"><div class="m-top"><span>{name}</span><span>基準 {ideal}</span></div>'
-            f'<div class="m-value">{int(angle)}°</div>{_pill(ev)}{note}</div>')
+def _metric(name, ideal, value, ev=None, sub=""):
+    pill = _pill(ev) if ev else ""
+    sub_html = f'<div class="m-sub">{html.escape(sub)}</div>' if sub else ""
+    return (f'<div class="metric"><div class="m-name">{name}</div><div class="m-ideal">{ideal}</div>'
+            f'<div class="m-line"><span class="m-value">{value}</span>{pill}</div>{sub_html}</div>')
 
 
-def _span(s):
-    if "touchdown" in s:
-        lean = f'（傾き {s["lean"]}°）' if "lean" in s else ""
-        return f'接地 F{s["touchdown"]}〜F{s["toeoff"]}　計測 F{s["frame"]}{lean}'
-    return f'Frame {s["frame"]}'
+def _advice(s):
+    """基準を外れた項目だけ、原因とドリルを1行ずつ。"""
+    items = [("膝", s["knee_res"], s["knee_drill"]), ("体幹", s["trunk_res"], s["trunk_drill"]),
+             ("体幹の回転", s["rot_res"], s["rot_drill"])]
+    lines = [f"<b>{n}</b>　{html.escape(c)} → <b>ドリル</b> {html.escape(d)}" for n, c, d in items if c]
+    if not lines:
+        return '<div class="advice">膝角度・体幹・体幹の回転は、すべてエリート基準の範囲内です</div>'
+    return '<div class="advice">' + "<br>".join(lines) + "</div>"
 
 
-def _step_row(s, jpg):
-    img = (f'<img alt="第{s["step"]}歩目の接地" src="data:image/jpeg;base64,{base64.b64encode(jpg).decode()}">'
+def _shot(jpg, label):
+    img = (f'<img alt="{label}" src="data:image/jpeg;base64,{base64.b64encode(jpg).decode()}">'
            if jpg else '<div class="noimg"></div>')
+    return f"<figure>{img}<figcaption>{label}</figcaption></figure>"
+
+
+def _step_row(s, jpg_td, jpg_to):
+    sep = "—" if s.get("knee_sep") is None else f'{s["knee_sep"]}%'
     return (
-        f'<div class="step-row">{img}<div>'
+        f'<div class="step-row"><div class="shots">'
+        + _shot(jpg_td, f'着地 F{s["touchdown"]}') + _shot(jpg_to, f'離地 F{s["toeoff"]}')
+        + '</div><div>'
         f'<div class="step-head"><span class="step-no">{s["step"]}歩目</span>'
-        f'<span class="step-meta">{_LEG.get(s["leg"], s["leg"])}　{_span(s)}</span></div>'
+        f'<span class="step-meta">{_LEG.get(s["leg"], s["leg"])}　着地 F{s["touchdown"]} → 離地 F{s["toeoff"]}'
+        f'　体幹 {s["trunk_td"]}° → {s["trunk_to"]}°</span></div>'
         f'<div class="metrics">'
-        + _metric("膝角度（股関節-膝-足首）", "152〜155°", s["knee_ang"], s["knee_eval"], s["knee_res"], s["knee_drill"])
-        + _metric("体幹角度（肩-股関節-膝）", "170〜176°", s["hip_ang"], s["hip_eval"], s["hip_res"], s["hip_drill"])
-        + '</div></div></div>'
+        + _metric("膝角度（着地）", "基準 152〜155°", f'{s["knee_ang"]}°', s["knee_eval"])
+        + _metric("体幹（離地）", "基準 約173°", f'{s["trunk_to"]}°', s["trunk_eval"])
+        + _metric("体幹の回転", f"基準 {engine.TRUNK_ROTATION_GOOD_MAX}°以内", f'{s["trunk_rot"]}°', s["rot_eval"])
+        + _metric("膝の離れ（着地）", "太もも長比・小さいほど良い", sep)
+        + '</div>' + _advice(s) + '</div></div>'
     )
 
 
@@ -343,16 +360,17 @@ def render_result(res):
     ex = res["extras"]
     steps = ex.get("steps")
 
-    head_l, head_r = columns([1, 1], vertical_alignment="center")
+    head_l, head_r = columns([3, 2], vertical_alignment="center")
     with head_l:
         st.markdown('<div class="res-title">診断結果</div>'
-                    f'<div class="res-sub">ラルフ・マンのエリート基準：膝 152〜155°　体幹 170〜176°'
-                    '<br>各接地で、足首〜胸の線が地面に最も垂直になった瞬間を計測</div>',
+                    '<div class="res-sub">ラルフ・マンの基準：膝（着地）152〜155°・体幹（離地）約173°'
+                    f'・体幹の回転 {engine.TRUNK_ROTATION_GOOD_MAX}°以内'
+                    '<br>体幹は胴体の傾き（直立 = 180°）。各歩の着地と離地で計測</div>',
                     unsafe_allow_html=True)
-    with head_r:
+    with head_r, keyed_container("res_actions"):
         b1, b2, b3 = st.columns(3)
         b1.button("設定に戻る", on_click=go_setup, **STRETCH)
-        b2.download_button("レポートを保存", res["report"], file_name="sprint_report.md", **STRETCH)
+        b2.download_button("レポート保存", res["report"], file_name="sprint_report.md", **STRETCH)
         if ex.get("thumbs"):
             if hasattr(st, "popover"):
                 try:
@@ -360,29 +378,29 @@ def render_result(res):
                 except TypeError:
                     pop = b3.popover("追跡確認")
                 with pop:
+                    if ex.get("lock_start") is not None:
+                        st.caption(f"解析対象：最初にロックオンした走者 1名（フレーム {ex['lock_start']}〜"
+                                   f"{ex['lock_end']}）。{ex.get('end_reason', '')}")
                     st.caption("解析した人の切り抜きです。同じ人が続いているか確認できます。")
                     st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=80)
             else:
                 with b3.expander("追跡確認"):
                     st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=80)
 
-    if ex.get("lock_start") is not None:
-        st.caption(f"解析対象：最初にロックオンした走者 1名（フレーム {ex['lock_start']}〜{ex['lock_end']}）。"
-                   f"{ex.get('end_reason', '')}")
-
     if steps is None:
         # 古い engine.py の場合：従来どおりレポート文とキャプチャを表示
         st.markdown(res["report"])
-        for _, jpg, cap_text in ex.get("captures", []):
-            st.image(jpg, caption=cap_text, **STRETCH)
+        for c in ex.get("captures", []):
+            st.image(c[-2], caption=c[-1], **STRETCH)
         return
     if not steps:
         st.warning("接地を検出できませんでした。「設定に戻る」から、解析を始める位置を見直すか、"
                    "地面を手動で指定してみてください。")
         return
 
-    caps = {c[0]: c[1] for c in ex.get("captures", [])}
-    st.markdown("".join(_step_row(s, caps.get(s["step"])) for s in steps), unsafe_allow_html=True)
+    caps = {(c[0], c[1]): c[2] for c in ex.get("captures", []) if len(c) == 4}
+    st.markdown("".join(_step_row(s, caps.get((s["step"], "td")), caps.get((s["step"], "to"))) for s in steps),
+                unsafe_allow_html=True)
 
 
 if on_result:
@@ -484,7 +502,7 @@ with left:
         else:
             legend += '<span><i class="y"></i>黄色の輪　足首の位置</span>'
         st.markdown(f'<div class="legend">{legend}</div>', unsafe_allow_html=True)
-        st.caption("各接地（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間の角度を計測します。"
+        st.caption("各歩の着地と離地の瞬間で、膝角度・体幹（胴体の傾き）・体幹の回転・膝の離れを計測します。"
                    + ("足首が緑の帯に入っている間を「接地」とみなします。" if manual else ""))
 
 # ----------------------------------------------------------------------
