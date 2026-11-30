@@ -22,6 +22,9 @@ import urllib.request
 
 import numpy as np
 
+# app.py と対で更新する版番号。app.py はこの番号で古い engine.py を検知する
+ENGINE_VERSION = 7
+
 MODEL_URLS = {
     "lite": ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
              "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"),
@@ -789,33 +792,6 @@ def trunk_angle(lms, aspect, direction=1):
     return int(round(180.0 - lean))
 
 
-def knee_separation(lms, stance_side, aspect):
-    """着地時の膝の離れ（ラルフ・マンの Knee Separation）。
-    両膝の前後（水平）の距離を、接地脚の太ももの長さに対する割合(%)で返す。0% = 膝がそろっている。"""
-    _, hp, kn, _ = _SIDE_IDX[stance_side][:4]
-    other = _SIDE_IDX["Left" if stance_side == "Right" else "Right"][2]
-    if min(lms[kn, 3], lms[other, 3], lms[hp, 3]) < 0.3:
-        return None
-    thigh = math.hypot((float(lms[kn, 0]) - float(lms[hp, 0])) * aspect, float(lms[kn, 1]) - float(lms[hp, 1]))
-    if thigh < 1e-6:
-        return None
-    gap = abs(float(lms[kn, 0]) - float(lms[other, 0])) * aspect
-    return int(round(100.0 * gap / thigh))
-
-
-# 体幹の回転（着地→離地で胴体の傾きが何度変わったか）の目安。
-# マン：エリートは「数度」、うまくない選手は「10〜20度」。数度 = 5度以内を良好とした（この5度はアプリ側の目安）
-TRUNK_ROTATION_GOOD_MAX = 5
-
-
-def evaluate_trunk_rotation(deg):
-    if deg <= TRUNK_ROTATION_GOOD_MAX:
-        return "ELITE (Few Degrees)", "", ""
-    label = "WARNING (Large Rotation)" if deg >= 10 else "WARNING (Trunk Rotation)"
-    return (label, "体幹（コア）の筋力不足、または動作のミスを上体の前後の揺れで補っている",
-            "ウォールピストン、動的プランク")
-
-
 def _first_ok(sg, rec, from_end=False, need=(11, 12, 23, 24, 25, 26, 27, 28), look=3):
     """接地区間の最初（または最後）の数フレームから、必要な関節が見えているフレームの位置を返す。"""
     order = list(zip(sg["pos"], sg["sides"]))
@@ -830,9 +806,7 @@ def _first_ok(sg, rec, from_end=False, need=(11, 12, 23, 24, 25, 26, 27, 28), lo
 def _build_steps(segs, rec, aspect, ground_angle=0.0):
     """接地区間ごとに、着地（Touchdown）と離地（Takeoff）の瞬間で計測・評価する。
     - 膝角度（股関節-膝-足首）: 着地で評価（152〜155°）
-    - 体幹（胴体の傾き・直立180°）: 離地で評価（170〜176°、マンの約173°）
-    - 体幹の回転: 着地→離地の体幹の変化（5°以内を良好）
-    - 膝の離れ: 着地で表示（太もも長比%）"""
+    - 体幹（胴体の傾き・直立180°）: 離地で評価（170〜176°、マンの約173°）"""
     direction = running_direction(rec)
     steps, skipped = [], []
     for sg in segs:
@@ -852,21 +826,16 @@ def _build_steps(segs, rec, aspect, ground_angle=0.0):
         if not (90 <= knee <= 180):   # 明らかな誤検出だけ除外
             skipped.append(td_frame)
             continue
-        trunk_td = trunk_angle(lms_td, aspect, direction)
         trunk_to = trunk_angle(lms_to, aspect, direction)
-        rot = abs(trunk_to - trunk_td)
         k_eval, k_res, k_drill = evaluate_knee(knee)
         t_eval, t_res, t_drill = evaluate_hip(trunk_to)      # 170〜176°（マン：離地で約173°）
-        r_eval, r_res, r_drill = evaluate_trunk_rotation(rot)
         steps.append({
             "step": len(steps) + 1, "leg": side,
             "touchdown": rec[i_td][0], "toeoff": rec[i_to][0], "frame": rec[i_td][0],
             "contact_start": td_frame, "contact_end": to_frame,
             "knee_ang": knee, "knee_eval": k_eval, "knee_res": k_res, "knee_drill": k_drill,
-            "trunk_td": trunk_td, "trunk_to": trunk_to,
+            "trunk_to": trunk_to,
             "trunk_eval": t_eval, "trunk_res": t_res, "trunk_drill": t_drill,
-            "trunk_rot": rot, "rot_eval": r_eval, "rot_res": r_res, "rot_drill": r_drill,
-            "knee_sep": knee_separation(lms_td, side, aspect),
         })
     return steps, skipped
 
@@ -881,7 +850,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 contacts, steps}
     ground_y_normalized=None のときは、地面を走者の足の動きから自動で検出する（推奨）。
     数値のときは、その高さ（±ground_tol）を地面として使う（手動指定）。
-    各接地区間の着地（Touchdown）と離地（Takeoff）の瞬間で、膝角度・体幹（胴体の傾き）・体幹の回転・膝の離れを計測する。
+    各接地区間の着地（Touchdown）で膝角度、離地（Takeoff）で体幹（胴体の傾き）を計測する。
     dry_run=True の場合は動画・静止画を出力せず、追跡と接地検出のみ行う。
     write_video=False の場合は解析動画だけを書き出さない（接地のキャプチャは作る）。
     """
@@ -1054,7 +1023,6 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         rec_map = dict(rec)
         for s in steps[:max_captures]:
             stance = s["leg"]
-            swing = "Left" if stance == "Right" else "Right"
             for kind, fidx in (("td", s["touchdown"]), ("to", s["toeoff"])):
                 jpg = frames_jpg.get(fidx)
                 if jpg is None:
@@ -1075,13 +1043,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 cv2.line(im, hip_m, (hip_m[0], sh_m[1]), (200, 200, 200), 1, cv2.LINE_AA)
                 cv2.line(im, hip_m, sh_m, (255, 255, 255), 2, cv2.LINE_AA)
                 if kind == "td":
-                    # 膝の離れ：両膝の前後の距離を黄色の線で示す
-                    kst, ksw = P(_SIDE_IDX[stance][2]), P(_SIDE_IDX[swing][2])
-                    y = max(kst[1], ksw[1]) + 14
-                    cv2.line(im, (kst[0], y), (ksw[0], y), (0, 220, 255), 2, cv2.LINE_AA)
-                    for kx, ky in (kst, ksw):
-                        cv2.line(im, (kx, ky), (kx, y), (0, 220, 255), 1, cv2.LINE_AA)
-                    txt = f"TOUCHDOWN  knee {s['knee_ang']}  trunk {s['trunk_td']}"
+                    txt = f"TOUCHDOWN  knee {s['knee_ang']}"
                 else:
                     txt = f"TAKEOFF  trunk {s['trunk_to']}"
                 _label(im, f"STEP {s['step']} ({stance})", (10, 22), TARGET_COLOR)
@@ -1104,9 +1066,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     report_text += "> 📌 **【ラルフ・マン エリート基準（比較用）】**\n"
     report_text += "> * **膝角度（股関節-膝-足首・着地時）:** `152〜155度` が理想（180度 = 太ももとすねが一直線）\n"
     report_text += ("> * **体幹角度（胴体の傾き・離地時）:** 約 `173度`（評価範囲 170〜176度）。直立 = 180度、前傾するほど小さい\n"
-                    "> * **体幹の回転（着地→離地）:** エリートは数度、うまくない選手は10〜20度"
-                    f"（このアプリでは {TRUNK_ROTATION_GOOD_MAX}度以内を良好とする）\n"
-                    "> * **膝の離れ（着地時）:** 膝がそろっているほど良い（数値基準なし。太もも長に対する%で表示）\n\n")
+                    "\n")
     report_text += ("> 📐 **計測タイミング:** 各接地の着地（Touchdown）と離地（Takeoff）の瞬間\n"
                     "> * 地面の向きは、画面の下辺と平行な線として扱います\n"
                     f"> * 接地の検出: {'走者の足の動きから自動検出' if auto_ground else f'手動指定（高さ {gy:.3f}・幅 {tol:.3f}）'}\n\n")
@@ -1123,7 +1083,6 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         report_text += "\n解析を始める位置や、地面の設定（自動／手動）を見直して再実行してください。\n"
     else:
         for data in steps:
-            sep = "—" if data["knee_sep"] is None else f"{data['knee_sep']}%"
             report_text += (f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / 着地 Frame {data['touchdown']} → "
                             f"離地 Frame {data['toeoff']}）**\n")
             report_text += (f"* **膝角度（着地）:** `計測値 {data['knee_ang']}度` （基準: 152〜155度） "
@@ -1134,11 +1093,6 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                             f"-> **{data['trunk_eval']}**\n")
             if data["trunk_res"]:
                 report_text += f"  * *原因:* {data['trunk_res']}\n  * *対策:* {data['trunk_drill']}\n"
-            report_text += (f"* **体幹の回転:** `着地 {data['trunk_td']}度 → 離地 {data['trunk_to']}度（{data['trunk_rot']}度）` "
-                            f"（基準: 数度・{TRUNK_ROTATION_GOOD_MAX}度以内） -> **{data['rot_eval']}**\n")
-            if data["rot_res"]:
-                report_text += f"  * *原因:* {data['rot_res']}\n  * *対策:* {data['rot_drill']}\n"
-            report_text += f"* **膝の離れ（着地）:** `{sep}`（太もも長に対する両膝の前後の距離。小さいほど膝がそろっている）\n"
             report_text += "\n---\n"
     if skipped:
         report_text += (f"\n※ 低信頼・極端な角度のため計測できなかった接地: {len(skipped)}件 "
