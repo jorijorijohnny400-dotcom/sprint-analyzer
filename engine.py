@@ -675,7 +675,7 @@ def _reencode_h264(path):
 
 
 # ----------------------------------------------------------------------
-# 接地区間の検出と「足首〜胸の線が地面に最も垂直になった瞬間」の選択
+# 接地区間の検出と、着地（Touchdown）・離地（Takeoff）での計測
 # ----------------------------------------------------------------------
 # 各側の (肩, 腰, 膝, 足首, かかと, つま先) のランドマーク番号
 _SIDE_IDX = {"Left": (11, 23, 25, 27, 29, 31), "Right": (12, 24, 26, 28, 30, 32)}
@@ -770,82 +770,103 @@ def detect_stances(rec, fps, ground_y=None, tol=0.05, final=False):
     return segs
 
 
-def chest_point(lms, aspect):
-    """胸の位置（両肩の中点から腰の中点へ 1/4 下がった点）。縦横比を戻した座標で返す。"""
-    sh = lms[[11, 12], :2].mean(axis=0)
-    hp = lms[[23, 24], :2].mean(axis=0)
-    c = sh + 0.25 * (hp - sh)
-    return float(c[0]) * aspect, float(c[1])
+def running_direction(rec):
+    """走る向き（画面右へ = 1、左へ = -1）。"""
+    if len(rec) < 2:
+        return 1
+    return 1 if person_center(rec[-1][1])[0] >= person_center(rec[0][1])[0] else -1
 
 
-def lean_from_vertical(lms, side, aspect, ground_angle=0.0):
-    """足首→胸の線が、地面に垂直な方向から何度傾いているか（符号付き・度）。0° = 地面に垂直。
-    ground_angle は画面上での地面の傾き（ラジアン。右下がりが正）。"""
-    a = _SIDE_IDX[side][3]
-    ax, ay = float(lms[a, 0]) * aspect, float(lms[a, 1])
-    cx, cy = chest_point(lms, aspect)
-    vx, vy = cx - ax, cy - ay
-    gx, gy = math.cos(ground_angle), math.sin(ground_angle)   # 地面の向き
-    nx, ny = gy, -gx                                          # 地面に垂直・上向き
-    return math.degrees(math.atan2(vx * gx + vy * gy, vx * nx + vy * ny))
+def trunk_angle(lms, aspect, direction=1):
+    """胴体の傾き（ラルフ・マンの体幹角度）。股関節の中点→両肩の中点の線が、真上から何度傾いているか。
+    直立 = 180°、前傾するほど小さくなる（約7°前傾 = 173°）。後傾すると 180° を超える。
+    地面は画面の下辺と平行として扱う。"""
+    sx, sy = float(lms[[11, 12], 0].mean()) * aspect, float(lms[[11, 12], 1].mean())
+    hx, hy = float(lms[[23, 24], 0].mean()) * aspect, float(lms[[23, 24], 1].mean())
+    forward = (sx - hx) * direction   # 進行方向へのずれ
+    up = hy - sy                       # 上向きを正に
+    lean = math.degrees(math.atan2(forward, up))
+    return int(round(180.0 - lean))
 
 
-def _pick_vertical_frame(cands):
-    """cands = [(位置, 傾き°)]（接地中の時間順）。傾きの変化に直線を当てはめ、0°（垂直）を通る時点に
-    最も近いフレームを選ぶ。1フレームずつの骨格のぶれに左右されにくい。"""
-    if len(cands) <= 2:
-        return min(cands, key=lambda c: abs(c[1]))[0]
-    t = np.array([c[0] for c in cands], dtype=float)
-    v = np.array([c[1] for c in cands], dtype=float)
-    keep = np.ones(len(t), bool)
-    for _ in range(2):   # 外れ値（大きく外れたフレーム）を除いて当てはめ直す
-        k, b = np.polyfit(t[keep], v[keep], 1)
-        res = np.abs(v - (k * t + b))
-        mad = float(np.median(res[keep])) or 1e-6
-        new_keep = res <= max(3.0 * mad, 2.0)
-        if new_keep.sum() < 2 or (new_keep == keep).all():
-            break
-        keep = new_keep
-    if abs(k) < 1e-6:
-        target = t[keep][np.argmin(np.abs(v[keep]))]
-    else:
-        target = min(max(-b / k, t.min()), t.max())   # 垂直を通る時点（接地区間の外なら端）
-    return int(cands[int(np.argmin(np.abs(t - target)))][0])
+def knee_separation(lms, stance_side, aspect):
+    """着地時の膝の離れ（ラルフ・マンの Knee Separation）。
+    両膝の前後（水平）の距離を、接地脚の太ももの長さに対する割合(%)で返す。0% = 膝がそろっている。"""
+    _, hp, kn, _ = _SIDE_IDX[stance_side][:4]
+    other = _SIDE_IDX["Left" if stance_side == "Right" else "Right"][2]
+    if min(lms[kn, 3], lms[other, 3], lms[hp, 3]) < 0.3:
+        return None
+    thigh = math.hypot((float(lms[kn, 0]) - float(lms[hp, 0])) * aspect, float(lms[kn, 1]) - float(lms[hp, 1]))
+    if thigh < 1e-6:
+        return None
+    gap = abs(float(lms[kn, 0]) - float(lms[other, 0])) * aspect
+    return int(round(100.0 * gap / thigh))
+
+
+# 体幹の回転（着地→離地で胴体の傾きが何度変わったか）の目安。
+# マン：エリートは「数度」、うまくない選手は「10〜20度」。数度 = 5度以内を良好とした（この5度はアプリ側の目安）
+TRUNK_ROTATION_GOOD_MAX = 5
+
+
+def evaluate_trunk_rotation(deg):
+    if deg <= TRUNK_ROTATION_GOOD_MAX:
+        return "ELITE (Few Degrees)", "", ""
+    label = "WARNING (Large Rotation)" if deg >= 10 else "WARNING (Trunk Rotation)"
+    return (label, "体幹（コア）の筋力不足、または動作のミスを上体の前後の揺れで補っている",
+            "ウォールピストン、動的プランク")
+
+
+def _first_ok(sg, rec, from_end=False, need=(11, 12, 23, 24, 25, 26, 27, 28), look=3):
+    """接地区間の最初（または最後）の数フレームから、必要な関節が見えているフレームの位置を返す。"""
+    order = list(zip(sg["pos"], sg["sides"]))
+    if from_end:
+        order = order[::-1]
+    for i, side in order[:look]:
+        if min(rec[i][1][j, 3] for j in need) >= 0.3:
+            return i, side
+    return None
 
 
 def _build_steps(segs, rec, aspect, ground_angle=0.0):
-    """接地区間ごとに、足首〜胸の線が地面（画面の下辺と平行）に最も垂直になったフレームを選び、
-    膝角度（股関節-膝-足首）と体幹角度（肩-股関節-膝）をラルフ・マン基準で評価する。"""
-    if ground_angle is None:
-        ground_angle = 0.0   # 地面は画面の下辺と平行
+    """接地区間ごとに、着地（Touchdown）と離地（Takeoff）の瞬間で計測・評価する。
+    - 膝角度（股関節-膝-足首）: 着地で評価（152〜155°）
+    - 体幹（胴体の傾き・直立180°）: 離地で評価（170〜176°、マンの約173°）
+    - 体幹の回転: 着地→離地の体幹の変化（5°以内を良好）
+    - 膝の離れ: 着地で表示（太もも長比%）"""
+    direction = running_direction(rec)
     steps, skipped = [], []
     for sg in segs:
         if not sg["complete"]:
             continue
         if sg["pos"][0] == 0:
             continue  # 追跡を始めた時点ですでに接地中（着地の瞬間が見えていない）の接地は数えない
-        cands, info = [], {}
-        for j, (i, side) in enumerate(zip(sg["pos"], sg["sides"])):
-            idx, lms = rec[i]
-            knee, hip, vis, bend = joint_angles(lms, side, aspect)
-            # 明らかな誤検出（極端な角度・低信頼）だけ除外
-            if vis >= 0.3 and 90 <= knee <= 180 and 110 <= hip <= 180:
-                lean = lean_from_vertical(lms, side, aspect, ground_angle)
-                cands.append((idx, lean))
-                info[idx] = (side, knee, hip, bend, lean)
-        td, to = rec[sg["pos"][0]][0], rec[sg["pos"][-1]][0]
-        if not cands:
-            skipped.append(td)
+        td_frame, to_frame = rec[sg["pos"][0]][0], rec[sg["pos"][-1]][0]
+        td = _first_ok(sg, rec)
+        to = _first_ok(sg, rec, from_end=True, need=(11, 12, 23, 24))
+        if td is None or to is None:
+            skipped.append(td_frame)
             continue
-        idx = _pick_vertical_frame(cands)
-        side, knee, hip, bend, lean = info[idx]
+        (i_td, side), (i_to, _) = td, to
+        lms_td, lms_to = rec[i_td][1], rec[i_to][1]
+        knee, hip, vis, _ = joint_angles(lms_td, side, aspect)
+        if not (90 <= knee <= 180):   # 明らかな誤検出だけ除外
+            skipped.append(td_frame)
+            continue
+        trunk_td = trunk_angle(lms_td, aspect, direction)
+        trunk_to = trunk_angle(lms_to, aspect, direction)
+        rot = abs(trunk_to - trunk_td)
         k_eval, k_res, k_drill = evaluate_knee(knee)
-        h_eval, h_res, h_drill = evaluate_hip(hip)
+        t_eval, t_res, t_drill = evaluate_hip(trunk_to)      # 170〜176°（マン：離地で約173°）
+        r_eval, r_res, r_drill = evaluate_trunk_rotation(rot)
         steps.append({
-            "step": len(steps) + 1, "frame": idx, "touchdown": td, "toeoff": to, "leg": side,
+            "step": len(steps) + 1, "leg": side,
+            "touchdown": rec[i_td][0], "toeoff": rec[i_to][0], "frame": rec[i_td][0],
+            "contact_start": td_frame, "contact_end": to_frame,
             "knee_ang": knee, "knee_eval": k_eval, "knee_res": k_res, "knee_drill": k_drill,
-            "hip_ang": hip, "hip_eval": h_eval, "hip_res": h_res, "hip_drill": h_drill,
-            "lean": round(abs(float(lean)), 1), "bend": round(float(bend), 4),
+            "trunk_td": trunk_td, "trunk_to": trunk_to,
+            "trunk_eval": t_eval, "trunk_res": t_res, "trunk_drill": t_drill,
+            "trunk_rot": rot, "rot_eval": r_eval, "rot_res": r_res, "rot_drill": r_drill,
+            "knee_sep": knee_separation(lms_td, side, aspect),
         })
     return steps, skipped
 
@@ -860,7 +881,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
                 contacts, steps}
     ground_y_normalized=None のときは、地面を走者の足の動きから自動で検出する（推奨）。
     数値のときは、その高さ（±ground_tol）を地面として使う（手動指定）。
-    各接地区間（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間の角度を計測する。
+    各接地区間の着地（Touchdown）と離地（Takeoff）の瞬間で、膝角度・体幹（胴体の傾き）・体幹の回転・膝の離れを計測する。
     dry_run=True の場合は動画・静止画を出力せず、追跡と接地検出のみ行う。
     write_video=False の場合は解析動画だけを書き出さない（接地のキャプチャは作る）。
     """
@@ -1021,40 +1042,54 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
             writer.release()
         gc.collect()
 
-    # ---- 接地区間ごとに「足首〜胸の線が地面に最も垂直な瞬間」を選ぶ ----
-    # 地面は常に「画面の下辺と平行な線」として扱う
+    # ---- 接地区間ごとに、着地と離地の瞬間で計測する（地面は画面の下辺と平行な線） ----
     steps, skipped = _build_steps(detect_stances(rec, fps, gy, tol, final=True), rec, aspect, 0.0)
     if max_steps and len(steps) > max_steps:
         steps = steps[:max_steps]
     if max_steps and len(steps) >= max_steps:
         skipped = [f for f in skipped if f < steps[-1]["touchdown"]]
 
-    # ---- 計測フレームのキャプチャ ----
+    # ---- 着地・離地のキャプチャ（captures = [(歩, "td"/"to", JPEG, 説明)]） ----
     if not dry_run:
         rec_map = dict(rec)
         for s in steps[:max_captures]:
-            jpg = frames_jpg.get(s["frame"])
-            if jpg is None:
-                continue
-            im = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
-            lms = rec_map[s["frame"]]
-            h_, w_ = im.shape[:2]
-            if not auto_ground:
-                _draw_ground(im, gy, tol)
-            an = _SIDE_IDX[s["leg"]][3]
-            cx_, cy_ = chest_point(lms, 1.0)
-            # 足首〜胸を結ぶ線（この線が地面に最も垂直になった瞬間を計測している）
-            cv2.line(im, (int(lms[an, 0] * w_), int(lms[an, 1] * h_)), (int(cx_ * w_), int(cy_ * h_)),
-                     (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.circle(im, (int(cx_ * w_), int(cy_ * h_)), 4, (255, 255, 255), -1, cv2.LINE_AA)
-            _draw_person(im, lms, TARGET_COLOR, 2)
-            _draw_ankles(im, lms, gy, tol)
-            _label(im, "TARGET", (10, 22), TARGET_COLOR)
-            _label(im, f"STEP {s['step']} ({s['leg']})  knee {s['knee_ang']}  trunk {s['hip_ang']}",
-                   (10, h_ - 12), (0, 255, 255))
-            ok_j, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            if ok_j:
-                captures.append((s["step"], buf.tobytes(), f"第{s['step']}歩目 / Frame {s['frame']} / {s['leg']}脚"))
+            stance = s["leg"]
+            swing = "Left" if stance == "Right" else "Right"
+            for kind, fidx in (("td", s["touchdown"]), ("to", s["toeoff"])):
+                jpg = frames_jpg.get(fidx)
+                if jpg is None:
+                    continue
+                im = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                lms = rec_map[fidx]
+                h_, w_ = im.shape[:2]
+
+                def P(i):
+                    return int(lms[i, 0] * w_), int(lms[i, 1] * h_)
+
+                if not auto_ground:
+                    _draw_ground(im, gy, tol)
+                _draw_person(im, lms, TARGET_COLOR, 2)
+                # 胴体の線（股関節の中点→両肩の中点）と、真上方向の基準線
+                hip_m = (int(lms[[23, 24], 0].mean() * w_), int(lms[[23, 24], 1].mean() * h_))
+                sh_m = (int(lms[[11, 12], 0].mean() * w_), int(lms[[11, 12], 1].mean() * h_))
+                cv2.line(im, hip_m, (hip_m[0], sh_m[1]), (200, 200, 200), 1, cv2.LINE_AA)
+                cv2.line(im, hip_m, sh_m, (255, 255, 255), 2, cv2.LINE_AA)
+                if kind == "td":
+                    # 膝の離れ：両膝の前後の距離を黄色の線で示す
+                    kst, ksw = P(_SIDE_IDX[stance][2]), P(_SIDE_IDX[swing][2])
+                    y = max(kst[1], ksw[1]) + 14
+                    cv2.line(im, (kst[0], y), (ksw[0], y), (0, 220, 255), 2, cv2.LINE_AA)
+                    for kx, ky in (kst, ksw):
+                        cv2.line(im, (kx, ky), (kx, y), (0, 220, 255), 1, cv2.LINE_AA)
+                    txt = f"TOUCHDOWN  knee {s['knee_ang']}  trunk {s['trunk_td']}"
+                else:
+                    txt = f"TAKEOFF  trunk {s['trunk_to']}"
+                _label(im, f"STEP {s['step']} ({stance})", (10, 22), TARGET_COLOR)
+                _label(im, txt, (10, h_ - 12), (0, 255, 255))
+                ok_j, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if ok_j:
+                    label = "着地" if kind == "td" else "離地"
+                    captures.append((s["step"], kind, buf.tobytes(), f"第{s['step']}歩目 {label} / Frame {fidx}"))
     frames_jpg.clear()
 
     playable = False
@@ -1067,11 +1102,14 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
     # ------------------------------ レポート ------------------------------
     report_text = "### 🏃‍♂️ スプリント バイオメカニクス 診断レポート（エリート基準連動型）\n\n"
     report_text += "> 📌 **【ラルフ・マン エリート基準（比較用）】**\n"
-    report_text += "> * **膝角度（股関節-膝-足首）:** `152〜155度` が理想（180度 = 太ももとすねが一直線）\n"
-    report_text += "> * **体幹角度（肩-股関節-膝）:** `170〜176度` が理想（180度 = 胴体と太ももが一直線）\n\n"
-    report_text += ("> 📐 **計測タイミング:** 各接地（着地〜離地）の中で、足首〜胸の線が地面に最も垂直になった瞬間\n"
+    report_text += "> * **膝角度（股関節-膝-足首・着地時）:** `152〜155度` が理想（180度 = 太ももとすねが一直線）\n"
+    report_text += ("> * **体幹角度（胴体の傾き・離地時）:** 約 `173度`（評価範囲 170〜176度）。直立 = 180度、前傾するほど小さい\n"
+                    "> * **体幹の回転（着地→離地）:** エリートは数度、うまくない選手は10〜20度"
+                    f"（このアプリでは {TRUNK_ROTATION_GOOD_MAX}度以内を良好とする）\n"
+                    "> * **膝の離れ（着地時）:** 膝がそろっているほど良い（数値基準なし。太もも長に対する%で表示）\n\n")
+    report_text += ("> 📐 **計測タイミング:** 各接地の着地（Touchdown）と離地（Takeoff）の瞬間\n"
                     "> * 地面の向きは、画面の下辺と平行な線として扱います\n"
-                    f"> * 地面: {'走者の足の動きから自動検出' if auto_ground else f'手動指定（高さ {gy:.3f}・幅 {tol:.3f}）'}\n\n")
+                    f"> * 接地の検出: {'走者の足の動きから自動検出' if auto_ground else f'手動指定（高さ {gy:.3f}・幅 {tol:.3f}）'}\n\n")
     if lock_start is not None:
         report_text += (f"> 🎯 **解析対象:** 最初にロックオンした走者 1名のみ（フレーム {lock_start}〜{lock_end}）\n"
                         f"> * {end_reason}\n"
@@ -1085,16 +1123,22 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         report_text += "\n解析を始める位置や、地面の設定（自動／手動）を見直して再実行してください。\n"
     else:
         for data in steps:
-            report_text += (f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / 接地 Frame {data['touchdown']}〜"
-                            f"{data['toeoff']}、計測 Frame {data['frame']}・足首〜胸の傾き {data['lean']}度）**\n")
-            report_text += (f"* **膝角度:** `計測値 {data['knee_ang']}度` （基準: 152〜155度） "
+            sep = "—" if data["knee_sep"] is None else f"{data['knee_sep']}%"
+            report_text += (f"**【第 {data['step']} 歩目】（{data['leg']} 脚 / 着地 Frame {data['touchdown']} → "
+                            f"離地 Frame {data['toeoff']}）**\n")
+            report_text += (f"* **膝角度（着地）:** `計測値 {data['knee_ang']}度` （基準: 152〜155度） "
                             f"-> **{data['knee_eval']}**\n")
             if data["knee_res"]:
                 report_text += f"  * *原因:* {data['knee_res']}\n  * *対策:* {data['knee_drill']}\n"
-            report_text += (f"* **体幹角度:** `計測値 {data['hip_ang']}度` （基準: 170〜176度） "
-                            f"-> **{data['hip_eval']}**\n")
-            if data["hip_res"]:
-                report_text += f"  * *原因:* {data['hip_res']}\n  * *対策:* {data['hip_drill']}\n"
+            report_text += (f"* **体幹角度（離地）:** `計測値 {data['trunk_to']}度` （基準: 約173度・170〜176度） "
+                            f"-> **{data['trunk_eval']}**\n")
+            if data["trunk_res"]:
+                report_text += f"  * *原因:* {data['trunk_res']}\n  * *対策:* {data['trunk_drill']}\n"
+            report_text += (f"* **体幹の回転:** `着地 {data['trunk_td']}度 → 離地 {data['trunk_to']}度（{data['trunk_rot']}度）` "
+                            f"（基準: 数度・{TRUNK_ROTATION_GOOD_MAX}度以内） -> **{data['rot_eval']}**\n")
+            if data["rot_res"]:
+                report_text += f"  * *原因:* {data['rot_res']}\n  * *対策:* {data['rot_drill']}\n"
+            report_text += f"* **膝の離れ（着地）:** `{sep}`（太もも長に対する両膝の前後の距離。小さいほど膝がそろっている）\n"
             report_text += "\n---\n"
     if skipped:
         report_text += (f"\n※ 低信頼・極端な角度のため計測できなかった接地: {len(skipped)}件 "
@@ -1113,7 +1157,7 @@ def analyze_sprint(input_video_path, ground_y_normalized=0.8, start_frame=0, end
         "size": size,
         "contacts": [d["frame"] for d in steps],
         "touchdowns": [d["touchdown"] for d in steps],
-        "steps": steps,  # 歩ごとの接地区間・計測フレーム・角度・評価・原因・ドリル（画面表示用）
+        "steps": steps,  # 歩ごとの着地・離地フレーム、角度・評価・原因・ドリル（画面表示用）
         "auto_ground": auto_ground,
     }
     return out_path, report_text, extras
