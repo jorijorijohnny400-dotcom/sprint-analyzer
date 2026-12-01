@@ -60,7 +60,6 @@ html, body, .stApp{
 [data-testid="stMainBlockContainer"], .block-container{ max-width:1120px; padding-top:1.9rem; padding-bottom:1rem; }
 footer, [data-testid="stFooter"]{ visibility:hidden; }
 [data-testid="stHeaderActionElements"]{ display:none; }
-.st-key-hidden_uploader{ display:none !important; }
 
 /* ---- 文字 ---- */
 .stApp, .stApp p, .stApp li, .stApp label, .stApp span,
@@ -213,6 +212,15 @@ def columns(spec, **kw):
 
 inject_css()
 
+# app.py と engine.py は対で更新する必要がある。古い engine.py のままなら、エラーの代わりに対処方法を表示
+REQUIRED_ENGINE_VERSION = 9
+_ENGINE_OK = getattr(engine, "ENGINE_VERSION", 0) >= REQUIRED_ENGINE_VERSION
+if not _ENGINE_OK:
+    st.error("engine.py が古いバージョンのままです。GitHub の engine.py を最新のものに差し替えてから、"
+             "右下の「Manage app」→「Reboot app」でアプリを再起動してください。")
+    st.stop()
+ROT_MAX = getattr(engine, "TRUNK_ROTATION_GOOD_MAX", 5)   # 体幹の回転の目安（度）
+
 # ページ（setup = 設定と解析 / result = 診断結果）
 # 結果ページでは設定用のスライダーを表示しないため、値が消えないよう明示的に保持する
 for _k in ("start_f", "ground_y", "tol", "manual_ground"):
@@ -226,7 +234,7 @@ on_result = st.session_state.get("page") == "result"
 # ----------------------------------------------------------------------
 # キャッシュ付きフレーム取得 + 人物検出 (プレビュー用)
 # ----------------------------------------------------------------------
-@st.cache_data(show_spinner=False, max_entries=24)
+@st.cache_data(show_spinner=False, max_entries=8)
 def cached_frame_people(path, idx, kind=MODEL_KIND):
     frame = engine.read_frame(path, idx, PREVIEW_WIDTH)
     if frame is None:
@@ -238,7 +246,8 @@ def discard_video():
     p = st.session_state.get("video_path")
     if p and os.path.exists(p):
         os.remove(p)
-    for k in ("video_path", "video_id", "info", "result", "page", "start_f", "ground_y", "tol", "target_no"):
+    for k in ("video_path", "video_id", "video_name", "info", "result", "page", "start_f", "ground_y", "tol",
+              "target_no"):
         st.session_state.pop(k, None)
     cached_frame_people.clear()
     gc.collect()
@@ -250,6 +259,18 @@ def discard_and_reset_uploader():
     st.session_state["uploader_n"] = st.session_state.get("uploader_n", 0) + 1
 
 
+def release_upload(uploaded):
+    """一時ファイルに保存した動画を、Streamlit 内部のメモリからも削除する。
+    （Streamlit はアップロード欄を空にしても、セッションが終わるまで動画データを保持し続けるため）"""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        ctx = get_script_run_ctx()
+        if ctx is not None and getattr(uploaded, "file_id", None):
+            ctx.uploaded_file_mgr.remove_file(ctx.session_id, uploaded.file_id)
+    except Exception:
+        pass   # 内部の仕組みが変わっていても、解析自体は続けられる
+
+
 def go_setup():
     st.session_state["page"] = "setup"
 
@@ -259,42 +280,43 @@ def go_result():
 
 
 # ----------------------------------------------------------------------
-# ステップ1: アップロード（結果ページでは隠すだけ。ファイルは保持される）
+# ステップ1: アップロード
+# 動画は一時ファイルに保存したら、アップロード欄を空にしてメモリから手放す（メモリ上限対策）
 # ----------------------------------------------------------------------
+has_video = bool(st.session_state.get("video_path")) and os.path.exists(st.session_state["video_path"])
+if not has_video:
+    on_result = False
+    st.session_state.pop("page", None)
+
 if not on_result:
     st.title("スプリント バイオメカニクス 診断システム")
     st.markdown('<p class="sub">横から撮影したスプリント動画をアップロードし、'
                 'ラルフ・マンのエリート基準に基づいた動作解析を行います。</p>', unsafe_allow_html=True)
     st.header("① 動画を選ぶ")
-    upload_box = st.container()
-else:
-    upload_box = keyed_container("hidden_uploader")
 
-with upload_box:
+if not has_video:
     uploaded = st.file_uploader("スプリント動画 (.mp4, .mov)", type=["mp4", "mov"], label_visibility="collapsed",
                                 key=f"uploader_{st.session_state.get('uploader_n', 0)}")
-
-if uploaded is None:
-    if "video_path" in st.session_state:
-        discard_video()
-    st.info("横から撮影した走りの動画をアップロードしてください。")
-    st.stop()
-
-vid_id = f"{uploaded.name}-{uploaded.size}"
-if st.session_state.get("video_id") != vid_id:
+    if uploaded is None:
+        st.info("横から撮影した走りの動画をアップロードしてください。")
+        st.stop()
     discard_video()
     tf = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
     tf.write(uploaded.getbuffer())
     tf.close()
     st.session_state["video_path"] = tf.name
-    st.session_state["video_id"] = vid_id
+    st.session_state["video_name"] = uploaded.name
+    release_upload(uploaded)
+    del uploaded
+    st.session_state["uploader_n"] = st.session_state.get("uploader_n", 0) + 1   # アップロード欄を空にする
     try:
         st.session_state["info"] = engine.get_video_info(tf.name)
     except Exception as e:
-        st.error(str(e))
         discard_video()
+        st.error(str(e))
         st.stop()
-    on_result = False
+    gc.collect()
+    st.rerun()
 
 path = st.session_state["video_path"]
 info = st.session_state["info"]
@@ -350,7 +372,7 @@ def _step_row(s, jpg_td, jpg_to):
         f'<div class="metrics">'
         + _metric("膝角度（着地）", "基準 152〜155°", f'{s["knee_ang"]}°', s["knee_eval"])
         + _metric("体幹（離地）", "基準 約173°", f'{s["trunk_to"]}°', s["trunk_eval"])
-        + _metric("体幹の回転", f"基準 {engine.TRUNK_ROTATION_GOOD_MAX}°以内", f'{s["trunk_rot"]}°', s["rot_eval"])
+        + _metric("体幹の回転", f"基準 {ROT_MAX}°以内", f'{s["trunk_rot"]}°', s["rot_eval"])
         + _metric("膝の離れ（着地）", "太もも長比・小さいほど良い", sep)
         + '</div>' + _advice(s) + '</div></div>'
     )
@@ -364,7 +386,7 @@ def render_result(res):
     with head_l:
         st.markdown('<div class="res-title">診断結果</div>'
                     '<div class="res-sub">ラルフ・マンの基準：膝（着地）152〜155°・体幹（離地）約173°'
-                    f'・体幹の回転 {engine.TRUNK_ROTATION_GOOD_MAX}°以内'
+                    f'・体幹の回転 {ROT_MAX}°以内'
                     '<br>体幹は胴体の傾き（直立 = 180°）。各歩の着地と離地で計測</div>',
                     unsafe_allow_html=True)
     with head_r, keyed_container("res_actions"):
@@ -387,6 +409,9 @@ def render_result(res):
                 with b3.expander("追跡確認"):
                     st.image([t[1] for t in ex["thumbs"]], caption=[f"F{t[0]}" for t in ex["thumbs"]], width=80)
 
+    if steps and any(k not in steps[0] for k in ("trunk_to", "trunk_td", "trunk_rot", "rot_eval")):
+        st.info("前のバージョンで解析した結果です。「設定に戻る」から、もう一度「動作解析を開始する」を押してください。")
+        return
     if steps is None:
         # 古い engine.py の場合：従来どおりレポート文とキャプチャを表示
         st.markdown(res["report"])
@@ -405,14 +430,19 @@ def render_result(res):
 
 if on_result:
     render_result(st.session_state["result"])
+    engine.trim_memory()
     st.stop()
 
 
 # ----------------------------------------------------------------------
 # 設定ページ
 # ----------------------------------------------------------------------
-st.caption(f"{info['width']}×{info['height']} / {fps:.1f}fps / {n_frames}フレーム "
-           f"（解析時は横幅{PREVIEW_WIDTH}pxに自動縮小します）")
+with st.container(border=True):
+    v1, v2 = columns([4, 1], vertical_alignment="center")
+    v1.markdown(f"**{html.escape(st.session_state.get('video_name', '動画'))}**")
+    v1.caption(f"{info['width']}×{info['height']} / {fps:.1f}fps / {n_frames}フレーム "
+               f"（解析時は横幅{PREVIEW_WIDTH}pxに自動縮小します）")
+    v2.button("別の動画を選ぶ", on_click=discard_and_reset_uploader, **STRETCH)
 
 st.session_state.setdefault("start_f", 0)
 st.session_state.setdefault("ground_y", 0.80)
@@ -539,3 +569,5 @@ if done:
 
 st.divider()
 st.button("アップロード動画と解析データを破棄する", on_click=discard_and_reset_uploader)
+
+engine.trim_memory()   # 使い終わったメモリを OS に返す（メモリ上限対策）
